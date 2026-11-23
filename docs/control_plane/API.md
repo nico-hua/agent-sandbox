@@ -420,6 +420,52 @@ curl -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" -i "http://127.0.0.1:1808
 }
 ```
 
+### `GET /v1/sandboxes/{sandbox_id}/pending-inspection`
+
+从列表选定 `pending` 实例后，用该接口诊断创建中断留下的资源。启用管理员认证时，请求携带控制面的 Bearer key。
+
+```bash
+curl -i -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" \
+  "http://127.0.0.1:18083/v1/sandboxes/$SANDBOX_ID/pending-inspection"
+```
+
+控制面按 ID 读取生命周期记录，用原事务和已绑定的工作区核验 Docker 资源，随后重读记录。查询只读取 Store 和 Runtime。HTTP 200 返回一次观测，例如只找到内部网络时：
+
+```json
+{
+  "code": 200,
+  "message": "ok",
+  "data": {
+    "sandbox_id": "sbx_0123456789abcdef0123456789abcdef",
+    "classification": "partial",
+    "reason": "resources_partial",
+    "found_resources": ["network"],
+    "missing_resources": ["container", "proxy", "ingress", "workspace"]
+  }
+}
+```
+
+| `classification` | `reason` | 此次观测 |
+| --- | --- | --- |
+| `all_present` | `resources_present` | 预期资源齐全且归属匹配 |
+| `partial` | `resources_partial` | 找到部分匹配资源 |
+| `not_found` | `resources_not_found` | 生命周期记录仍在，未找到匹配的受管资源 |
+| `conflict` | `resource_ownership_conflict`、`workspace_binding_conflict`、`endpoint_auth_configuration_conflict` 或 `network_configuration_conflict` | 归属、工作区绑定、入口配置或网络配置冲突 |
+| `changed` | `pending_record_changed` | 核验期间记录内容发生变化或消失，两个资源列表为空 |
+
+列表只包含资源类型，例如 `container`、`proxy`、`network`、`ingress`、`workspace` 和启用受控出口时的 `egress`。归属冲突可能阻止完成清点，此时两个列表均可为空。创建确认和 Agent 就绪继续由现有恢复流程判定。`not_found` 仅描述本次核验结果，记录年龄无法证明创建已经结束。
+
+| HTTP 状态码 | `message` | 含义 |
+| --- | --- | --- |
+| 400 | `invalid sandbox ID` | 路径 ID 格式无效 |
+| 401 | `authentication required` | 已启用认证且凭据缺失或无效 |
+| 404 | `sandbox not found` | 初次查询没有生命周期记录 |
+| 409 | `sandbox is not pending` | 初次读取时记录为 `active` 或 `deleting` |
+| 503 | `sandbox lifecycle metadata is unavailable` 或 `sandbox pending inspection is unavailable` | 存储读取失败或无法可靠核验 Docker 资源 |
+| 504 | `sandbox pending inspection timed out` | 达到 `sandbox_query_timeout` |
+
+超时或取消后，控制面等待已经启动的读取和检查收尾，因此实际返回可能超过查询期限。启动恢复、周期回收和显式删除各自使用原入口。
+
 ## 6. 查询本机入口
 
 ### `GET /v1/sandboxes/{sandbox_id}/endpoint`

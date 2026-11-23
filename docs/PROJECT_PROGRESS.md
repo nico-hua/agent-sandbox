@@ -6,6 +6,9 @@
 
 ### 2026-11-23
 
+- 新增单实例 `GET /v1/sandboxes/{sandbox_id}/pending-inspection`。按保存的事务和工作区绑定核验资源，再重读生命周期记录。响应只公开资源类型与稳定原因，记录变化或消失时返回 `changed` 和空资源列表。超时或取消后等待已经启动的检查收尾。见 [Pending 诊断 API](control_plane/API.md#get-v1sandboxessandbox_idpending-inspection)。
+- WSL 控制面 pending 专项及恢复回归 95 项通过，依赖边界、认证与响应协议 123 项通过，默认全量 2,231 项通过、43 项跳过。SDK 默认 560 项通过、1 项跳过。两个 Go 模块的普通测试、竞态检测和 vet、锁定依赖同步、Python 编译、Compose 配置和 Git 差异检查通过。本轮使用临时 SQLite 和测试替身，未运行真实 Docker 集成。
+
 - CommandRunner 将进程和管道等待的 `WaitDelay` 固定为 1 秒。管道收尾超时使用现有的命令超时响应。Runner 和输出收尾完成后，同一个 Agent 可以复用执行额度。见 [时间、取消与进程组](sandbox_agent/DESIGN.md#时间取消与进程组)。
 - WSL2 和 Go 1.25.9 下，旧实现复现直接子进程退出 3 秒后仍在等待。修复后 stdout、stderr、主动取消和非零退出的专项用例约 1 秒返回，并验证并发上限为 1 的 Agent 在返回 504 后仍能执行下一条命令。新回归连续 5 轮通过，两个 Go 模块的普通测试、竞态检测及 vet 通过。控制面默认 2,209 项通过、43 项跳过，SDK 默认 560 项通过、1 项跳过。锁定依赖、Python 编译、Compose 配置和 Git 差异检查通过。真实 Docker 集成本轮未运行。
 

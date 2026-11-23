@@ -153,6 +153,7 @@ async def test_bad_credentials_share_fixed_response(headers, caplog):
     ("GET", "/openapi.json"), ("GET", "/v1/sandboxes"), ("POST", "/v1/sandboxes"),
     ("GET", f"/v1/sandboxes/{SBX}"), ("GET", f"/v1/sandboxes/{SBX}/endpoint"),
     ("GET", f"/v1/sandboxes/{SBX}/readyz"), ("POST", f"/v1/sandboxes/{SBX}/renew"),
+    ("GET", f"/v1/sandboxes/{SBX}/pending-inspection"),
     ("POST", f"/v1/sandboxes/{SBX}/pause"), ("POST", f"/v1/sandboxes/{SBX}/resume"),
     ("DELETE", f"/v1/sandboxes/{SBX}"), ("POST", "/v1/workspaces"),
     ("GET", f"/v1/workspaces/{WSP}"), ("DELETE", f"/v1/workspaces/{WSP}"),

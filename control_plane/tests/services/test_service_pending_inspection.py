@@ -6,6 +6,7 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock, call
 
 import pytest
 
@@ -16,6 +17,7 @@ from control_plane.services.sandbox_service import SandboxService
 from control_plane.storage.base import LifecycleStoreError
 from control_plane.storage.sqlite.sqlite_store import SQLiteLifecycleStore
 from control_plane.tests.fakes import FakeRuntime
+from control_plane.tests.storage.fakes import TOKEN, WORKSPACE_ID, binding, lifecycle, workspace
 
 
 CREATED_AT = datetime(2026, 10, 20, 8, 0, 0, 123456, tzinfo=UTC)
@@ -200,6 +202,7 @@ async def test_record_changes_during_runtime_inspection_override_observation(
     assert result.error is None
     assert result.items[0].classification == "changed"
     assert result.items[0].reason == "pending_record_changed"
+    assert result.items[0].found_resources == result.items[0].missing_resources == ()
     assert runtime.inspections == [(original.sandbox_id, original.transaction_id)]
     assert await store.get(original.sandbox_id) == current
     assert runtime.specs == runtime.deletions == []
@@ -256,6 +259,71 @@ async def test_runtime_unavailable_is_isolated_and_later_candidates_are_inspecte
     assert result.error is None
     assert await store.get(first.sandbox_id) == first
     assert await store.get(second.sandbox_id) == second
+
+
+@pytest.mark.anyio
+async def test_single_inspection_reads_only_the_original_workspace_bound_record(store, monkeypatch):
+    """Use exact transaction and binding identities without mutating occupancy or other pending rows."""
+    await store.create_workspace(workspace())
+    available = await store.confirm_workspace(WORKSPACE_ID, TOKEN, expected_version=0)
+    record = lifecycle()
+    expected_binding = binding(record)
+    await store.create_with_workspace(record, expected_binding, expected_workspace_version=available.version)
+    other = await add_pending(store, 1)
+    occupied = await store.get_workspace(WORKSPACE_ID)
+    original_get = store.get
+    get = AsyncMock(wraps=original_get)
+    read_binding = AsyncMock(wraps=store.get_workspace_binding)
+    monkeypatch.setattr(store, "get", get)
+    monkeypatch.setattr(store, "get_workspace_binding", read_binding)
+    monkeypatch.setattr(store, "list_pending", AsyncMock(side_effect=AssertionError("unexpected batch read")))
+    runtime = InspectionRuntime()
+    expected = SandboxResourceInspection(record.sandbox_id, "all_present", "resources_present", ROLES)
+    runtime.inspect_resources = AsyncMock(return_value=expected)
+
+    inspection = await inspection_service(runtime, store).inspect_pending(record.sandbox_id)
+
+    assert inspection == expected
+    assert get.await_args_list == [call(record.sandbox_id), call(record.sandbox_id)]
+    read_binding.assert_awaited_once_with(record.sandbox_id, record.transaction_id)
+    runtime.inspect_resources.assert_awaited_once_with(
+        record.sandbox_id, expected_transaction_id=record.transaction_id, expected_workspace=expected_binding,
+    )
+    store.list_pending.assert_not_awaited()
+    assert await original_get(record.sandbox_id) == record
+    assert await original_get(other.sandbox_id) == other
+    assert await store.get_workspace(WORKSPACE_ID) == occupied
+    assert runtime.specs == runtime.queries == runtime.deletions == []
+
+
+@pytest.mark.anyio
+async def test_single_inspection_cancellation_during_initial_read_never_starts_runtime(store, monkeypatch):
+    """Settle the submitted Store read through cancellation without starting another worker."""
+    record = await add_pending(store, 1)
+    entered, release = asyncio.Event(), asyncio.Event()
+    runtime = InspectionRuntime()
+
+    async def read(sandbox_id):
+        """Hold the first Store read until the cancelled caller releases it."""
+        assert sandbox_id == record.sandbox_id
+        entered.set()
+        await release.wait()
+        return record
+
+    monkeypatch.setattr(store, "get", AsyncMock(side_effect=read))
+    task = asyncio.create_task(inspection_service(runtime, store).inspect_pending(record.sandbox_id))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+        outcomes = await asyncio.gather(task, return_exceptions=True)
+
+    assert isinstance(outcomes[0], asyncio.CancelledError)
+    store.get.assert_awaited_once_with(record.sandbox_id)
+    assert runtime.inspections == []
 
 
 @pytest.mark.anyio

@@ -17,6 +17,7 @@ async def test_framework_errors_and_health_share_envelope():
             ("GET", "/healthz/", 404, "route not found", None),
             ("GET", "/unknown", 404, "route not found", None),
             ("GET", "/v1/sandboxes/invalid", 400, "invalid sandbox ID", None),
+            ("GET", "/v1/sandboxes/invalid/pending-inspection", 400, "invalid sandbox ID", None),
             ("GET", "/v1/workspaces/invalid", 400, "invalid workspace ID", None),
             ("POST", "/healthz", 405, "method not allowed", None),
             ("DELETE", "/v1/sandboxes/sbx_123?delete_workspace=bad", 400, "invalid request", None),

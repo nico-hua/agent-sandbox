@@ -36,6 +36,7 @@ from control_plane.domain.maintenance import (
     SandboxPendingRecoveryResult,
     SandboxReapItem,
     SandboxReapResult,
+    SandboxResourceInspection,
 )
 from control_plane.domain.sandbox import (
     BUILTIN_ENVIRONMENTS,
@@ -415,6 +416,11 @@ class SandboxService:
         except Exception as error:  # noqa: BLE001
             return SandboxReapItem(sandbox_id, "failed", _reap_failure_reason(error))
         return SandboxReapItem(sandbox_id, "succeeded", "deleted")
+
+    async def inspect_pending(self, sandbox_id: str) -> SandboxResourceInspection:
+        """Diagnose one saved pending instance without locking out its live creation."""
+        require_sandbox_id(sandbox_id)
+        return await self._maintenance.inspect_pending(sandbox_id)
 
     async def inspect_pending_once(self, limit: int = 100) -> SandboxPendingInspectionResult:
         """Read resource evidence for one bounded round of pending records."""

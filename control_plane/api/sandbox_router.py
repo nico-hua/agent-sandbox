@@ -2,7 +2,7 @@
 
 import asyncio
 import re
-from typing import Annotated
+from typing import Annotated, get_args
 
 from fastapi import APIRouter, Path, Query, Request
 from fastapi.responses import JSONResponse
@@ -22,10 +22,22 @@ from control_plane.domain.errors import (
     SandboxReadinessTimeout,
     SandboxServiceEndpointTimeout,
 )
-from control_plane.domain.sandbox import format_utc_datetime
+from control_plane.domain.sandbox import ResourceKind, format_utc_datetime
 from control_plane.services.sandbox_service import SandboxService
 
 SandboxID = Annotated[str, Path(pattern=r"^sbx_[0-9a-f]{32}$")]
+_PENDING_INSPECTION_ROLES = get_args(ResourceKind)
+# Only these diagnostic codes are public, even if an adapter supplies a different reason.
+_PENDING_INSPECTION_REASONS = {
+    "all_present": ("resources_present",),
+    "partial": ("resources_partial",),
+    "not_found": ("resources_not_found",),
+    "conflict": (
+        "resource_ownership_conflict", "workspace_binding_conflict",
+        "endpoint_auth_configuration_conflict", "network_configuration_conflict",
+    ),
+    "changed": ("pending_record_changed",),
+}
 
 
 def sandbox_router(
@@ -34,6 +46,27 @@ def sandbox_router(
 ) -> APIRouter:
     """Register routes with read-only deadlines and Service-managed cancellation for writes."""
     router = APIRouter()
+
+    @router.get("/v1/sandboxes/{sandbox_id}/pending-inspection")
+    async def inspect_pending_sandbox(sandbox_id: SandboxID) -> JSONResponse:
+        """Return a read-only pending inventory under the shared sandbox query deadline."""
+        deadline = asyncio.timeout(sandbox_query_timeout)
+        try:
+            async with deadline:
+                result = await service.inspect_pending(sandbox_id)
+        except (TimeoutError, SandboxError) as error:
+            # Settling an expired observation can surface a late adapter failure.
+            if isinstance(error, TimeoutError) or deadline.expired():
+                return error_response(504, "sandbox pending inspection timed out")
+            return domain_error_response(error)
+        reasons = _PENDING_INSPECTION_REASONS[result.classification]
+        return success_response({
+            "sandbox_id": result.sandbox_id,
+            "classification": result.classification,
+            "reason": result.reason if result.reason in reasons else reasons[0],
+            "found_resources": [role for role in result.found_resources if role in _PENDING_INSPECTION_ROLES],
+            "missing_resources": [role for role in result.missing_resources if role in _PENDING_INSPECTION_ROLES],
+        })
 
     @router.get("/v1/sandboxes/{sandbox_id}/readyz")
     async def check_sandbox_ready(sandbox_id: SandboxID) -> JSONResponse:

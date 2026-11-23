@@ -90,6 +90,14 @@ class SandboxQueryFailed(SandboxError):
     """Report an ambiguous or malformed managed Docker state."""
 
 
+class SandboxPendingInspectionConflict(SandboxError):
+    """Reject inspection of a record whose initial management state is not pending."""
+
+
+class SandboxPendingInspectionUnavailable(SandboxError):
+    """Report that the Runtime could not provide a reliable pending inventory."""
+
+
 class SandboxEndpointUnavailable(SandboxError):
     """Report an existing sandbox whose dedicated entry cannot be verified."""
 

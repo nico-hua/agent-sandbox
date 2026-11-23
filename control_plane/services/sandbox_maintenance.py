@@ -4,7 +4,6 @@ import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
 from datetime import datetime
 from typing import Protocol
 
@@ -26,6 +25,8 @@ from control_plane.domain.errors import (
     SandboxMetadataConflict,
     SandboxMetadataUnavailable,
     SandboxNotFound,
+    SandboxPendingInspectionConflict,
+    SandboxPendingInspectionUnavailable,
     SandboxQueryFailed,
 )
 from control_plane.domain.maintenance import (
@@ -39,7 +40,7 @@ from control_plane.domain.maintenance import (
 from control_plane.domain.sandbox import SandboxLifecycleRecord
 from control_plane.runtime.base_runtime import SandboxRuntime
 from control_plane.services.endpoint_access import verified_endpoint_credential
-from control_plane.services.sandbox_queries import identities_match
+from control_plane.services.sandbox_queries import identities_match, read_lifecycle_record
 from control_plane.services.workspace_service import WorkspaceService
 from control_plane.storage.base import (
     LifecycleRecordNotFound,
@@ -178,6 +179,21 @@ class SandboxMaintenance:
                 return SandboxReapResult(now, tuple(items), error=item.reason)
         return SandboxReapResult(now, tuple(items))
 
+    async def inspect_pending(self, sandbox_id: str) -> SandboxResourceInspection:
+        """Read one pending identity and settle each started observation before cancelling."""
+        lookup = asyncio.create_task(read_lifecycle_record(self._store, sandbox_id))
+        candidate = await settle_task(lookup, propagate_cancellation=True)
+        if candidate is None:
+            raise SandboxNotFound()
+        if candidate.management_state != "pending":
+            raise SandboxPendingInspectionConflict()
+
+        worker = asyncio.create_task(self._inspect_pending_candidate(candidate))
+        inspection = await settle_task(worker, propagate_cancellation=True)
+        if inspection.classification == "unavailable" or inspection.sandbox_id != sandbox_id:
+            raise SandboxPendingInspectionUnavailable()
+        return inspection
+
     async def inspect_pending_once(self, limit: int = 100) -> SandboxPendingInspectionResult:
         """Observe one bounded pending batch without recovery, health checks or age assumptions."""
         if type(limit) is not int or not 1 <= limit <= 2**63 - 1:
@@ -224,14 +240,11 @@ class SandboxMaintenance:
             observed = SandboxResourceInspection(
                 sandbox_id, "unavailable", "runtime_inspection_failed",
             )
-        try:
-            current = await self._store.get(sandbox_id)
-        except Exception as error:
-            raise SandboxMetadataUnavailable(sandbox_id) from error
+        current = await read_lifecycle_record(self._store, sandbox_id)
         # Neither this reread nor Docker discovery is a cross-system snapshot.
         # Compare the entire immutable record, including original identity/version.
         if current != candidate or current.management_state != "pending":
-            return replace(observed, classification="changed", reason="pending_record_changed")
+            return SandboxResourceInspection(sandbox_id, "changed", "pending_record_changed")
         return observed
 
     async def recover_pending_once(self, limit: int = 100) -> SandboxPendingRecoveryResult:
