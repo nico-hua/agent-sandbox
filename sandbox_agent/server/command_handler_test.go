@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -415,6 +416,12 @@ func TestCommandHandlerMapsRunnerErrors(t *testing.T) {
 		{
 			name:       "deadline",
 			err:        fmt.Errorf("wrapped: %w", context.DeadlineExceeded),
+			statusCode: http.StatusGatewayTimeout,
+			message:    "command execution timed out",
+		},
+		{
+			name:       "pipe wait expiry",
+			err:        fmt.Errorf("wrapped: %w", exec.ErrWaitDelay),
 			statusCode: http.StatusGatewayTimeout,
 			message:    "command execution timed out",
 		},

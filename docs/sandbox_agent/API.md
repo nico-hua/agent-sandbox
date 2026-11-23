@@ -70,7 +70,9 @@ Agent 未知路由也返回 HTTP 404。方法错误返回 HTTP 405 并保留 `Al
 
 env 的变量名必须非空，不能包含 `=` 或 NUL；变量值不能包含 NUL。timeout 和输出上限的 `null` 与省略一样应用默认值，显式 0 或负数会返回 400，不能用来关闭限制。其他不能由 HTTP 校验提前发现的执行问题，例如程序不存在、不可执行或 cwd 不存在，同步调用返回 500，SSE 和后台任务仍在各自的业务数据中报告 `command_start_failed`。
 
-同步、SSE 和后台命令共享一个执行额度，默认同时 4 条；启动参数 `-max-concurrent-commands` 可设为 1～1024。先校验请求，再获取额度；满额立即返回 429，不排队。查询与取消不占用执行额度。同步和 SSE 断线会取消执行；后台任务登记成功后不随提交请求结束或断开而取消。额度都需等待 runner 和输出收集结束才释放；直接子进程退出但后代持有管道时，仍存在[超时与清理限制](DESIGN.md#时间取消与进程组)。
+同步、SSE 和后台命令共享一个执行额度，默认同时 4 条。启动参数 `-max-concurrent-commands` 可设为 1～1024。先校验请求，再获取额度，满额立即返回 429。查询与取消不占用执行额度。同步和 SSE 断线会取消执行，已登记的后台任务独立于提交请求。Runner 和输出收尾完成后才释放额度。
+
+管道收尾预算固定为 1 秒，从执行 context 结束或 Go 观察到直接子进程退出时开始，以先发生者为准。如果命令正常退出后等待管道超时，同步接口返回 HTTP 504。仍连接的 SSE 客户端收到 `failure / command_timeout`，后台任务记录为 `failed / command_timeout`。详见 [时间、取消与进程组](DESIGN.md#时间取消与进程组)。
 
 ### POST /v1/commands:run
 
@@ -92,7 +94,7 @@ env 的变量名必须非空，不能包含 `=` 或 NUL；变量值不能包含 
 | 413 | `command output exceeded the limit` | stdout 或 stderr 超过单流上限，执行已取消 |
 | 500 | `command could not be started` | 无法启动程序，或其他未单独分类的 runner 错误 |
 | 429 | `too many commands are running` | 三种执行方式共享的命令额度已满 |
-| 504 | `command execution timed out` | runner 返回 context deadline exceeded |
+| 504 | `command execution timed out` | 命令执行期限到期，或正常退出后等待输出管道收尾超时 |
 
 runner 错误返回统一 JSON，不附带已收集的部分 stdout/stderr。客户端断开或 context 取消时，handler 不再写响应。
 
@@ -431,7 +433,7 @@ curl -N -H 'Content-Type: application/json' \
   "$BASE_URL/v1/commands:stream"
 ```
 
-断开后客户端不会收到终止事件；服务端触发取消，并在 runner 收尾后释放命令并发额度。后代持有管道时可能无法及时收尾，边界见[超时与清理限制](DESIGN.md#时间取消与进程组)。此接口没有命令 ID 或断开后的状态查询。
+断开后客户端不会收到终止事件。服务端触发取消，并在 Runner 收尾后释放命令并发额度。管道收尾与慢客户端的期限见 [时间、取消与进程组](DESIGN.md#时间取消与进程组)。此接口没有命令 ID 或断开后的状态查询。
 
 ### 上传、相对路径处理与下载
 

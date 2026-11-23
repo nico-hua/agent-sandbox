@@ -89,7 +89,9 @@ Linux runner 通过 `Setpgid` 为命令创建独立进程组，并把 `exec.Cmd.
 
 进程组用于取消传播，不是安全隔离或完整的进程树跟踪。主动创建新会话或离开该进程组的后代不在这一清理保证内；Agent 没有每命令 cgroup、独立身份或独立文件系统。命令之间也没有 workspace 锁或额外权限边界。
 
-当前 runner 未设置 `exec.Cmd.WaitDelay`，也没有独立的后代回收流程。结合 [Go 1.25 的 Cmd 实现](https://github.com/golang/go/blob/go1.25.0/src/os/exec/exec.go)，直接子进程先退出后，context watcher 可能已结束，而后代仍持有 stdout/stderr 管道。即使后代仍在原进程组，`cmd.Run()` 也可能继续等待 EOF、长期占用命令额度，且不保证返回超时错误。HTTP 写入期限和连接关闭不能替代这一进程清理边界。
+Runner 为 `exec.Cmd.WaitDelay` 设置固定的 1 秒预算。从执行 context 结束或 Go 观察到直接子进程退出时开始计时，以先发生者为准。预算耗尽后，Go 关闭仍打开的管道，并等待输出复制收尾。Runner 仍优先报告输出超限及已有的 context 错误。context 尚有效时，`exec.ErrWaitDelay` 使用统一的命令超时响应。普通非零退出继续返回程序退出码。共享额度在 Runner 和对应执行模式的输出收尾结束后释放。
+
+直接子进程退出后，Go 的 context watcher 可能已经结束。此时 `WaitDelay` 通过关闭管道结束等待，仍持有管道的后代可能继续运行。SSE 写入和慢客户端继续受执行 context 与 HTTP 写入期限约束。见 [Go 1.25 的 Cmd 实现](https://github.com/golang/go/blob/go1.25.0/src/os/exec/exec.go)。
 
 ### 输出上限
 

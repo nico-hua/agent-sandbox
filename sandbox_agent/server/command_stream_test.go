@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -171,6 +172,7 @@ func TestCommandStreamFailureEvents(t *testing.T) {
 	}{
 		{"start", "command_start_failed", "command could not be started", errors.New("not found")},
 		{"timeout", "command_timeout", "command execution timed out", context.DeadlineExceeded},
+		{"pipe wait expiry", "command_timeout", "command execution timed out", exec.ErrWaitDelay},
 		{"limit", "output_limit_exceeded", "command output exceeded the limit", command.ErrOutputLimitExceeded},
 	}
 	for _, test := range tests {

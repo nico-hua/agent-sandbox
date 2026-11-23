@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
@@ -200,6 +201,7 @@ func TestBackgroundErrorsAreStable(t *testing.T) {
 	}{
 		{"start", errors.New("private command and credentials"), "command_start_failed"},
 		{"timeout", context.DeadlineExceeded, "command_timeout"},
+		{"pipe wait expiry", exec.ErrWaitDelay, "command_timeout"},
 		{"output", command.ErrOutputLimitExceeded, "output_limit_exceeded"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

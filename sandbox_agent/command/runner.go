@@ -10,6 +10,9 @@ import (
 	"time"
 )
 
+// commandWaitDelay bounds subprocess and pipe cleanup after cancellation or direct exit.
+const commandWaitDelay = time.Second
+
 // Request describes a program invocation, its working directory and environment,
 // and its optional time and per-stream output limits.
 type Request struct {
@@ -82,6 +85,7 @@ func Run(ctx context.Context, request Request, stdin io.Reader, stdout io.Writer
 
 	cmd := exec.CommandContext(executionContext, request.Argv[0], request.Argv[1:]...)
 	configureProcessGroup(cmd)
+	cmd.WaitDelay = commandWaitDelay
 	if request.Cwd != "" {
 		cmd.Dir = request.Cwd
 	}

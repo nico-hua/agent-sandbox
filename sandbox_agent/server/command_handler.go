@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -199,12 +200,12 @@ func writeCommandError(response http.ResponseWriter, err error) {
 	writeAPIError(response, status, public.Message)
 }
 
-// commandFailure returns the public error shared by JSON and SSE command responses.
+// commandFailure returns the public error shared by synchronous, SSE, and background commands.
 func commandFailure(err error) (int, apiError) {
 	switch {
 	case errors.Is(err, command.ErrOutputLimitExceeded):
 		return http.StatusRequestEntityTooLarge, apiError{"output_limit_exceeded", "command output exceeded the limit"}
-	case errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, exec.ErrWaitDelay):
 		return http.StatusGatewayTimeout, apiError{"command_timeout", "command execution timed out"}
 	default:
 		return http.StatusInternalServerError, apiError{"command_start_failed", "command could not be started"}
