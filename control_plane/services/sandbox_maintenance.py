@@ -247,6 +247,22 @@ class SandboxMaintenance:
             return SandboxResourceInspection(sandbox_id, "changed", "pending_record_changed")
         return observed
 
+    async def recover_pending(self, sandbox_id: str) -> SandboxPendingRecoveryItem:
+        """Confirm one pending record while the caller holds exclusive application ownership."""
+        lookup = asyncio.create_task(read_lifecycle_record(self._store, sandbox_id))
+        try:
+            candidate = await settle_task(lookup, propagate_cancellation=True)
+        except SandboxMetadataUnavailable:
+            return SandboxPendingRecoveryItem(sandbox_id, "failed", "sandbox_metadata_unavailable")
+        if candidate is None:
+            return SandboxPendingRecoveryItem(sandbox_id, "skipped", "sandbox_not_found")
+        if candidate.management_state != "pending":
+            return SandboxPendingRecoveryItem(sandbox_id, "skipped", "sandbox_not_pending")
+
+        worker = asyncio.create_task(self._recover_pending_candidate(candidate))
+        item, _ = await settle_task(worker, propagate_cancellation=True)
+        return item
+
     async def recover_pending_once(self, limit: int = 100) -> SandboxPendingRecoveryResult:
         """Confirm one bounded pending batch without repairing or compensating runtime resources.
 
@@ -310,7 +326,7 @@ class SandboxMaintenance:
             return SandboxPendingRecoveryItem(sandbox_id, "skipped", "pending_record_changed"), None
         except Exception:  # noqa: BLE001
             return SandboxPendingRecoveryItem(
-                sandbox_id, "failed", "sandbox_metadata_unavailable",
+                sandbox_id, "failed", "pending_activation_uncertain",
             ), "sandbox_metadata_unavailable"
         return SandboxPendingRecoveryItem(sandbox_id, "recovered", "recovered"), None
 

@@ -58,6 +58,37 @@ uv run --locked uvicorn control_plane.app:app --app-dir .. --host 127.0.0.1 --po
 
 启动持有实际数据库路径的 RunLock 后，初始化空新库或核验现有 schema 7 的完整 DDL 和外键。版本或结构不匹配时，控制面拒绝启动并保留数据库内容。需要使用新库时，通过 `.env` 中的 `AGENT_SANDBOX_DATABASE_PATH` 指定新的数据库路径。
 
+## 离线恢复单个 pending 实例
+
+可先通过 [pending 诊断接口](API.md#get-v1sandboxessandbox_idpending-inspection) 查看资源。随后停止使用该数据库的控制面进程，保留目标的 Docker 容器、网络和工作区。在仓库根目录执行，下例的 ID 应替换为实际目标。
+
+```bash
+SANDBOX_ID=sbx_0123456789abcdef0123456789abcdef
+uv run --project control_plane --locked python -m control_plane.ops.recover_pending --sandbox-id "$SANDBOX_ID"
+```
+
+命令使用控制面的 `.env` 和数据库路径，非阻塞获取同一把 RunLock。数据库缺失、为空或 schema 不兼容时，现有 Store 查询会失败。确认时重新核验原事务的 Docker 资源、就绪状态、工作区绑定、入口和凭据，随后重读记录并检查期限。提交只将目标的 `management_state` 改为 `active`，并将版本递增一次。原期限、入口、凭据和工作区占用继续沿用。确认恢复后重启控制面，可通过实例列表、详情和入口接口继续管理原实例。
+
+正常运行的命令向标准输出写一条 JSON。确认恢复退出码为 0，跳过或失败为 1。参数错误在读取配置前退出，退出码为 2，用法说明写入标准错误。
+
+```json
+{"sandbox_id":"sbx_0123456789abcdef0123456789abcdef","outcome":"recovered","reason":"recovered"}
+```
+
+| `outcome` | `reason` | 后续处理 |
+| --- | --- | --- |
+| `skipped` | `sandbox_not_found`、`sandbox_not_pending` | 核对 ID 和当前状态。已是 `active` 时重复运行会跳过。 |
+| `skipped` | `sandbox_expired`、`sandbox_not_ready` | 核对原期限和 Agent 健康状态。 |
+| `skipped` | `resources_partial`、`resources_not_found`、`resource_ownership_conflict` | 使用诊断接口核对当前资源。 |
+| `skipped` | `workspace_binding_conflict`、`sandbox_identity_mismatch`、`sandbox_endpoint_unavailable`、`sandbox_endpoint_auth_unavailable` | 核对原工作区绑定、实例身份和入口。 |
+| `skipped` | `pending_record_changed` | 重读目标，确认当前记录和版本。 |
+| `failed` | `control_plane_busy` | 控制面或另一个运维进程正在持锁。待它退出后再执行。 |
+| `failed` | `control_plane_lock_failed`、`control_plane_configuration_invalid`、`sandbox_metadata_unavailable`、`docker_unavailable` | 检查本机锁、`.env`、已有 schema 7 数据库或 Docker daemon。 |
+| `failed` | `sandbox_query_failed`、`sandbox_recovery_failed` | 本次核验失败。用诊断接口复查目标资源与归属。 |
+| `failed` | `pending_activation_uncertain`、`pending_recovery_interrupted` | 重新查询实际管理状态。提交可能已经完成。 |
+
+按 Ctrl+C 时，运行锁保留到已启动的工作收尾。SQLite 修改已经确认或结果不明时，先查看实际记录，重试仍受原事务、版本和 `pending` 状态约束。
+
 ## 隔离验收
 
 默认测试依赖临时 SQLite、假 Runtime 和假 Docker 客户端。本地 loopback 测试需要能绑定端口。默认套件和编译检查见 [项目 README](../../README.md)。

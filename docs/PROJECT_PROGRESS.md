@@ -6,6 +6,9 @@
 
 ### 2026-11-23
 
+- 新增离线命令 `control_plane.ops.recover_pending`。命令持同库 RunLock，复用启动恢复的单候选核验和原版本提交。确认只更新指定实例的状态与版本。重复运行时跳过已确认的记录，提交应答丢失或中断时提示重查实际状态。见 [离线恢复手册](control_plane/RUNBOOK.md#离线恢复单个-pending-实例)。
+- WSL 验证命令帮助、启动恢复及诊断回归。专项 134 项通过，控制面默认 2,256 项通过、43 项跳过。依赖边界专项通过。临时库覆盖 schema 拒绝、锁竞争、提交期间重复取消，以及重启后继续查询原入口、凭据和工作区。SDK 默认 560 项通过、1 项跳过，两个 Go 模块的普通测试、竞态检测和 vet、锁定依赖、Python 编译、Compose 配置及 Git 差异检查通过。本轮未运行真实 Docker 集成。
+
 - 新增单实例 `GET /v1/sandboxes/{sandbox_id}/pending-inspection`。按保存的事务和工作区绑定核验资源，再重读生命周期记录。响应只公开资源类型与稳定原因，记录变化或消失时返回 `changed` 和空资源列表。超时或取消后等待已经启动的检查收尾。见 [Pending 诊断 API](control_plane/API.md#get-v1sandboxessandbox_idpending-inspection)。
 - WSL 控制面 pending 专项及恢复回归 95 项通过，依赖边界、认证与响应协议 123 项通过，默认全量 2,231 项通过、43 项跳过。SDK 默认 560 项通过、1 项跳过。两个 Go 模块的普通测试、竞态检测和 vet、锁定依赖同步、Python 编译、Compose 配置和 Git 差异检查通过。本轮使用临时 SQLite 和测试替身，未运行真实 Docker 集成。
 

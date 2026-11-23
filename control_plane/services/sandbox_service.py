@@ -33,6 +33,7 @@ from control_plane.domain.errors import (
 )
 from control_plane.domain.maintenance import (
     SandboxPendingInspectionResult,
+    SandboxPendingRecoveryItem,
     SandboxPendingRecoveryResult,
     SandboxReapItem,
     SandboxReapResult,
@@ -433,6 +434,11 @@ class SandboxService:
     async def get_service_endpoint(self, sandbox_id: str, port: int) -> SandboxServiceEndpoint:
         """Deliver a verified local application route with the original credential."""
         return await self._endpoint_access.get_service_endpoint(sandbox_id, port)
+
+    async def recover_pending(self, sandbox_id: str) -> SandboxPendingRecoveryItem:
+        """Confirm one target while the caller holds the control plane's database run lock."""
+        require_sandbox_id(sandbox_id)
+        return await self._maintenance.recover_pending(sandbox_id)
 
     async def recover_pending_once(self, limit: int = 100) -> SandboxPendingRecoveryResult:
         """Confirm one bounded pending batch while the caller excludes active creation."""
