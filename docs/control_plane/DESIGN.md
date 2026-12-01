@@ -172,9 +172,13 @@ pending（version 0） → active → deleting → 移除记录
 
 匹配请求在 `BEGIN IMMEDIATE` 内独占一个 ready 成员、记录领取时间、更新租期并移除池归属。交接全程没有 Docker 或网络 I/O，原事务、凭据和预算沿用。领取时间作为公开创建时间，原物理时间继续用于标签与 endpoint 核验。首次交付后，补池使用全新实例和私有卷。
 
+### 自适应目标与排队
+
+容量策略、短期需求计数和前台队列归持有 RunLock 的服务进程。后台按同一策略目标核对池成员，并把目标传入预写事务。扩池前读取同库名额与各项持久预留的快照，实际预写仍在原写事务内复查。缩池先用原事务和预期池状态认领清理，若领取先提交即跳过该资源。就绪发布与槽位释放均可唤醒等待者。参数、窗口和排队顺序见[运行手册](RUNBOOK.md#自适应预热容量与前台队列)。
+
 ### 冷创建与确认
 
-1. HTTP 层按实际字节有界读取最多 4 KiB，允许空请求或受约束 JSON；检查结构和字段，交由不可变 `SandboxCreateOptions`、`SandboxResources`、`SandboxNetwork` 严格校验数值和域名策略。Service 的无参数 `create()` 保持默认配置，接受选项时再次校验，并确认环境名在本 Service 的不可变注册集合中，然后非阻塞申请创建额度。满额抛出 `SandboxCreateCapacityExceeded`，HTTP 返回固定 429 `sandbox_create_capacity_exceeded`；只有准入成功后才生成身份、采样初始时间。
+1. HTTP 层按实际字节有界读取最多 4 KiB，允许空请求或受约束 JSON；检查结构和字段，交由不可变 `SandboxCreateOptions`、`SandboxResources`、`SandboxNetwork` 严格校验数值和域名策略。Service 的无参数 `create()` 保持默认配置，接受选项时再次校验，并确认环境名在本 Service 的不可变注册集合中，然后非阻塞申请创建额度。默认满额抛出 `SandboxCreateCapacityExceeded`，HTTP 返回固定 429 `sandbox_create_capacity_exceeded`；只有准入成功后才生成身份、采样初始时间。
 2. Service 按创建策略为受保护实例用 `secrets.token_urlsafe(32)` 生成独立 Token；Store 在 `BEGIN IMMEDIATE` 内检查全部生命周期记录数量，再与 `pending`、版本 0 的记录及可选工作区占用原子写入。达到 `max_instances` 时不写入任何一项，Service 返回独立的实例总量 429。插入失败或 ID 冲突不调用 Runtime，也不创建 Docker 资源。
 3. Service 将环境名、资源值与网络策略放入现有 `SandboxSpec`，Runtime.create(spec) 契约不变。Docker 后端维护内置与可信装配追加环境的不可变镜像映射，预检所选主镜像、固定入口镜像，仅非空策略时额外预检固定出口镜像；不 pull/build/fallback。主镜像和出口镜像预检后按本轮 ID 创建，避免标签变化。主容器转换 CPU 和内存参数，默认创建五项资源，启用策略时增加专属出口容器并注入固定代理变量；不允许覆盖任意镜像、代理额度、实际 Docker 网络、挂载、权限或其他安全配置。
 4. Runtime 成功后，Service 按原事务 ID 和版本原子激活记录。只有激活也成功才返回 HTTP 200 与 `started`；这不等待 Agent 或 proxy 健康检查。
@@ -182,7 +186,7 @@ pending（version 0） → active → deleting → 移除记录
 
 SQLite 与 Docker 没有跨系统原子事务。SQL 回滚不能撤销 Docker 操作，数据库有记录不证明实例已经创建成功或仍存在。激活失败可能发生在 durable commit 之后，版本结果未知时保留记录与资源用于诊断。
 
-创建额度由每个 Service 自己持有，检查与占用之间没有异步让出点，当前事件循环内的竞争调用不会突破上限；满额无等待队列。额度从准入持续到本次操作及必要收尾结束，包含预写、创建、确认、晚到成功后的补偿，以及首次和重复取消时的关键任务等待，再由 `finally` 释放一次。不通过另一个无人等待的后台创建任务缩短额度生命周期。明确报告不确定结果并完成本次收尾后释放额度，残留 pending 及诊断依据继续保留，不永久占用创建额度。
+创建额度由每个 Service 自己持有，检查与占用之间没有异步让出点，当前事件循环内的竞争调用不会突破上限。队列长度大于 0 时，满额的前台请求可等待。额度从准入持续到本次操作及必要收尾结束，包含预写、创建、确认、晚到成功后的补偿，以及首次和重复取消时的关键任务等待，再由 `finally` 释放一次。不通过另一个无人等待的后台创建任务缩短额度生命周期。明确报告不确定结果并完成本次收尾后释放额度，残留 pending 及诊断依据继续保留，不永久占用创建额度。
 
 查询、健康、endpoint、续期、删除和回收不受创建额度限制。生产装配为一个应用持有一个 Service，不使用全局计数、跨线程锁或分布式协调；不同 Service 的额度独立。创建并发准入不限制已创建实例数、不预留资源、不限制请求速率，也不提供整机容量保证或跨应用、进程、worker 的总量约束。
 

@@ -51,6 +51,18 @@ class SandboxCreateCapacityExceeded(SandboxError):
     """Reject a creation before allocating an identity when Service admission is full."""
 
 
+class SandboxCreateQueueFull(SandboxCreateCapacityExceeded):
+    """Reject a cold-path arrival when all foreground waiting places are occupied."""
+
+
+class SandboxCreateQueueTimeout(SandboxCreateCapacityExceeded):
+    """Report expiration of the bounded wait for a foreground creation opportunity."""
+
+
+class SandboxCreateClientDisconnected(SandboxError):
+    """Withdraw a passive foreground waiter whose caller has closed its transport."""
+
+
 class SandboxEnvironmentNotRegistered(SandboxError):
     """Reject an unregistered environment before creating resources or allocating identity."""
 

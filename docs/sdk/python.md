@@ -229,6 +229,8 @@ SDK 要求成功 JSON 响应为 HTTP 200，顶层仅含 `code`、`message`、`da
 | 413 / 429 | `payload_too_large` / `too_many_requests` |
 | 500 / 503 / 504 | `internal_error` / `unavailable` / `gateway_timeout` |
 
+启用前台队列后，原有 SDK 的 `create_sandbox()` 调用会在服务端等待可用槽位或兼容实例。队满及等待超时分别返回 429 消息 `sandbox creation queue full` 与 `sandbox creation queue wait timed out`，仍映射为 `too_many_requests`。客户端 HTTP 超时还需涵盖领取或冷创建本身的耗时。[排队规则](../control_plane/RUNBOOK.md#自适应预热容量与前台队列)
+
 创建时同库 CPU、内存、PID 或容器预算不足会返回 HTTP 429，SDK 错误类别为 `too_many_requests`，服务端消息为 `sandbox resource budget exceeded`。请求参数和重试行为沿用现有创建接口。[同库资源预算](../control_plane/RUNBOOK.md#同库资源预算)
 
 SDK 为创建沙箱、续期和创建工作区发送 JSON 对象。直接调用这三个 HTTP 接口时，顶层为非对象的合法 JSON 返回 500，JSON 语法错误和非法对象字段返回 400。 [控制面 JSON 请求体错误](../control_plane/API.md#json-请求体错误)

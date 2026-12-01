@@ -2,7 +2,8 @@
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Collection
+import time
+from collections.abc import AsyncIterator, Callable, Collection
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -62,6 +63,7 @@ def _assemble_application(
     lifecycle_store: LifecycleStore,
     agent_probe: AgentHealthProbe,
     environment_names: Collection[str],
+    *, monotonic: Callable[[], float] = time.monotonic,
 ) -> FastAPI:
     """Bind dependencies to HTTP routes and the application lifecycle."""
     authentication = auth_settings(settings.api_key) if settings.auth_enabled else None
@@ -73,6 +75,14 @@ def _assemble_application(
         max_concurrent_creates=settings.max_concurrent_creates,
         max_instances=settings.max_instances,
         warm_pool_size=settings.warm_pool_size,
+        warm_pool_min_size=settings.warm_pool_min_size,
+        warm_pool_max_size=settings.warm_pool_max_size,
+        warm_pool_window_seconds=settings.warm_pool_window_seconds,
+        warm_pool_min_samples=settings.warm_pool_min_samples,
+        warm_pool_cooldown_seconds=settings.warm_pool_cooldown_seconds,
+        create_queue_size=settings.create_queue_size,
+        create_queue_timeout_seconds=settings.create_queue_timeout_seconds,
+        monotonic=monotonic,
         resource_budget=ResourceBudget(
             cpu_millis=settings.budget_cpu_millis, memory_mib=settings.budget_memory_mib,
             pids=settings.budget_pids, containers=settings.budget_containers,
@@ -129,14 +139,17 @@ def _assemble_application(
             # entire batch completes. The task runs after this context yields.
             yield
         finally:
+            # Stop queue waits as shutdown begins, even if an in-flight reaper
+            # candidate still needs time to settle its Docker operation.
+            stopping_pool = asyncio.create_task(service.stop_warm_pool()) if pool_starting else None
             try:
                 if task is not None:
                     await stop_reaper(task)
             finally:
                 application.state.reaper_task = None
                 try:
-                    if pool_starting:
-                        await settle_task(asyncio.create_task(service.stop_warm_pool()), propagate_cancellation=True)
+                    if stopping_pool is not None:
+                        await settle_task(stopping_pool, propagate_cancellation=True)
                 finally:
                     try:
                         if run_lock is not None:
@@ -159,7 +172,9 @@ def _assemble_application(
     application.state.pending_recovery_result = None
 
     application.include_router(health_router(service, settings.readiness_timeout))
-    application.include_router(sandbox_router(service, settings.sandbox_query_timeout))
+    application.include_router(sandbox_router(
+        service, settings.sandbox_query_timeout, create_queue_enabled=settings.create_queue_size > 0,
+    ))
     application.include_router(workspace_router(service, settings.sandbox_query_timeout))
     return application
 

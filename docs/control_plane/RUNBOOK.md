@@ -123,6 +123,46 @@ SELECT sandbox_id, transaction_id, state, ready_at_us FROM warm_pool_entries ORD
 
 真实验收使用本地两个镜像、独立临时库和测试自己的 Docker 资源，在 `control_plane/` 执行 `RUN_DOCKER_INTEGRATION=1 uv run --locked pytest -q tests/integration -k warm_pool`。用例实际领取原容器、通过 SDK 执行命令并检查补池。
 
+## 自适应预热容量与前台队列
+
+在 `control_plane/.env` 中选择容量模式。以下固定配置始终以 1 个待领取实例为目标，创建槽满时沿用立即拒绝：
+
+```dotenv
+AGENT_SANDBOX_WARM_POOL_SIZE=1
+AGENT_SANDBOX_CREATE_QUEUE_SIZE=0
+```
+
+以下配置启用自适应模式，从 0 个开始，至多保有 3 个待领取实例。创建槽满时可让最多 8 个前台请求各等 5 秒：
+
+```dotenv
+AGENT_SANDBOX_WARM_POOL_MIN_SIZE=0
+AGENT_SANDBOX_WARM_POOL_MAX_SIZE=3
+AGENT_SANDBOX_WARM_POOL_WINDOW_SECONDS=30
+AGENT_SANDBOX_WARM_POOL_MIN_SAMPLES=3
+AGENT_SANDBOX_WARM_POOL_COOLDOWN_SECONDS=60
+AGENT_SANDBOX_CREATE_QUEUE_SIZE=8
+AGENT_SANDBOX_CREATE_QUEUE_TIMEOUT_SECONDS=5
+```
+
+最小和最大容量须成对配置，满足 `0 ≤ min ≤ max ≤ 1024`。提供这两项时使用自适应目标，省略时使用固定大小。队列可单独启用。关闭实例认证后只走冷创建，已保存的池成员由后台排空。
+
+| 窗口观察 | 容量决策 |
+| --- | --- |
+| 连续两个完整窗口，各有至少 3 个兼容前台请求，且各有至少 1 个首次未命中 | 若能容纳新的目标，加 1 |
+| 连续两个完整窗口都没有兼容请求 | 减 1，最低到配置的最小值 |
+| 样本不足、尚在冷却期或已到边界 | 维持当前目标 |
+| 实例名额或已配置预算不够，或数据库无法证明余量 | 抑制扩容，实际创建仍需通过 SQLite 原子准入 |
+
+示例采用默认的 30 秒窗口、3 个样本和 60 秒冷却。窗口最短为 0.001 秒，最小样本须为正整数，冷却可设为 0。只有启用认证、有效规格与预热规格相同的前台请求参与统计。目标为 0 时仍记录需求。每个兼容请求只记录一次首次领取机会。并发请求依次领取已有 Ready 成员时，各自记为命中；确认当前没有可领成员时记为未命中。排队后重试领取不会增加样本。
+
+在控制面日志配置中为 `control_plane.services` 启用 INFO 级别输出。日志 `warm_pool_window` 给出请求数、命中、未命中及当前目标，`warm_pool_decision` 给出原目标、新目标和原因。`sustained_misses` 和 `idle` 分别表示持续未命中和空闲；`capacity` 表示余量不足，`capacity_unknown` 表示预留成本未知或无法读取可信的容量快照。`create_queued` 记录等待深度，`create_rejected` 记录拒绝原因及当时的队列深度。
+
+调整使用进程内单调时钟，两次变更至少相隔一个冷却期。若后台操作跨过多个窗口，恢复调度时按最近两个完整窗口判定一次，每次最多调整 1 个实例。重启后从最小目标重新采样，后台按 SQLite 中的归属核对已有资源。
+
+所有通过规格校验的前台创建都可等待冷创建槽位。槽位释放时按到达顺序分配。出现 Ready 时优先唤醒最早的兼容请求，所以队首若需要自定义环境，后面的 basic 请求仍能领取。已有前台等待者优先于新补池。等待本身不分配 ID、占用工作区或扣预算。等待取消、到期或停机后退出队列，已开始的领取或冷创建沿原事务收尾。若 SQLite 实际准入报告预算或实例名额用尽，该次创建直接返回相应的容量错误。
+
+在 `control_plane/` 运行 `RUN_DOCKER_INTEGRATION=1 uv run --locked pytest -q tests/integration -k 'adaptive_pool or warm_pool'` 可验证两种模式的真实容器交付。自适应用例在独立库中驱动窗口，并在缩池后通过原实例执行命令。
+
 ## 离线恢复单个 pending 实例
 
 可先通过 [pending 诊断接口](API.md#get-v1sandboxessandbox_idpending-inspection) 查看资源。随后停止使用该数据库的控制面进程，保留目标的 Docker 容器、网络和工作区。在仓库根目录执行，下例的 ID 应替换为实际目标。

@@ -242,3 +242,34 @@ async def test_configured_container_budget_rejects_before_docker(monkeypatch, tm
             response = await client.post("/v1/sandboxes")
     assert response.status_code == 429
     assert_failure(response, "sandbox resource budget exceeded")
+
+
+def test_adaptive_pool_create_queue_dotenv(monkeypatch, tmp_path):
+    """Read paired adaptive bounds and the bounded queue independently of the fixed target."""
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "AGENT_SANDBOX_WARM_POOL_MIN_SIZE=0\nAGENT_SANDBOX_WARM_POOL_MAX_SIZE=4\n"
+        "AGENT_SANDBOX_CREATE_QUEUE_SIZE=3\nAGENT_SANDBOX_CREATE_QUEUE_TIMEOUT_SECONDS=2.5\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "ENV_FILE", env_file)
+    settings = config.ControlPlaneSettings.from_env()
+    assert (settings.warm_pool_min_size, settings.warm_pool_max_size) == (0, 4)
+    assert (settings.create_queue_size, settings.create_queue_timeout_seconds) == (3, 2.5)
+    assert (settings.warm_pool_window_seconds, settings.warm_pool_min_samples,
+            settings.warm_pool_cooldown_seconds) == (30, 3, 60)
+
+
+@pytest.mark.parametrize("options", [
+    {"warm_pool_min_size": 0}, {"warm_pool_max_size": 2},
+    {"warm_pool_min_size": 2, "warm_pool_max_size": 1},
+    {"warm_pool_min_size": 0, "warm_pool_max_size": 1025},
+    {"warm_pool_window_seconds": float("nan")}, {"warm_pool_min_samples": True},
+    {"warm_pool_cooldown_seconds": -1}, {"create_queue_size": -1},
+    {"create_queue_size": True}, {"create_queue_timeout_seconds": float("inf")},
+    {"create_queue_timeout_seconds": 0},
+])
+def test_adaptive_pool_create_queue_invalid_configuration(options):
+    """Reject ambiguous bounds, invalid durations and noninteger count settings at startup."""
+    with pytest.raises(ValueError):
+        config.ControlPlaneSettings(**options)

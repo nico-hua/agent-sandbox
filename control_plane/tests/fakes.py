@@ -3,6 +3,8 @@
 import asyncio
 import hashlib
 import threading
+import time
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import (
     UTC,
@@ -54,6 +56,7 @@ def create_test_app(
     *,
     store: LifecycleStore | None = None,
     agent_probe: AgentHealthProbe | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
     **options: Any,
 ) -> FastAPI:
     """Exercise real routing and lifespan with controlled dependencies and settings."""
@@ -73,7 +76,7 @@ def create_test_app(
     )
     lifecycle_store = store if store is not None else SQLiteLifecycleStore(settings.database_path)
     probe = agent_probe if agent_probe is not None else HTTPAgentHealthProbe()
-    return _assemble_application(settings, backend, lifecycle_store, probe, frozenset(images))
+    return _assemble_application(settings, backend, lifecycle_store, probe, frozenset(images), monotonic=monotonic)
 
 
 class FakeLifecycleStore:

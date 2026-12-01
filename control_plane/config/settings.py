@@ -12,8 +12,12 @@ from types import MappingProxyType
 from dotenv import dotenv_values
 
 from control_plane.config.defaults import (
+    DEFAULT_CREATE_QUEUE_TIMEOUT_SECONDS,
     DEFAULT_MAX_CONCURRENT_CREATES,
     DEFAULT_MAX_INSTANCES,
+    DEFAULT_POOL_COOLDOWN_SECONDS,
+    DEFAULT_POOL_MIN_SAMPLES,
+    DEFAULT_POOL_WINDOW_SECONDS,
     DEFAULT_REAPER_BATCH_LIMIT,
     DEFAULT_REAPER_INTERVAL_SECONDS,
 )
@@ -54,6 +58,31 @@ def validate_warm_pool_size(value: int) -> None:
         raise ValueError("warm_pool_size must be an integer between 0 and 1024")
 
 
+def validate_pool_policy(
+    fixed_size: int, minimum: int | None, maximum: int | None,
+    window_seconds: float, min_samples: int, cooldown_seconds: float,
+) -> None:
+    """Require paired adaptive bounds and meaningful finite window settings."""
+    validate_warm_pool_size(fixed_size)
+    if minimum is not None or maximum is not None:
+        if type(minimum) is not int or type(maximum) is not int or not 0 <= minimum <= maximum <= 1024:
+            raise ValueError("warm_pool_min_size and warm_pool_max_size must satisfy 0 <= min <= max <= 1024")
+    if type(window_seconds) not in (float, int) or not 0.001 <= window_seconds < math.inf:
+        raise ValueError("warm_pool_window_seconds must be finite and at least 0.001")
+    if type(min_samples) is not int or min_samples < 1:
+        raise ValueError("warm_pool_min_samples must be a positive integer")
+    if type(cooldown_seconds) not in (float, int) or not 0 <= cooldown_seconds < math.inf:
+        raise ValueError("warm_pool_cooldown_seconds must be nonnegative and finite")
+
+
+def validate_create_queue(size: int, timeout_seconds: float) -> None:
+    """Require a bounded request count and a positive finite wait."""
+    if type(size) is not int or size < 0:
+        raise ValueError("create_queue_size must be a nonnegative integer")
+    if type(timeout_seconds) not in (float, int) or not 0 < timeout_seconds < math.inf:
+        raise ValueError("create_queue_timeout_seconds must be positive and finite")
+
+
 def _parse_budget(value: str) -> int:
     """Require an explicit positive decimal integer for enabled budget dimensions."""
     value = value.strip()
@@ -89,6 +118,13 @@ class ControlPlaneSettings:
     max_concurrent_creates: int = field(default=DEFAULT_MAX_CONCURRENT_CREATES, metadata={"parse": int})
     max_instances: int = field(default=DEFAULT_MAX_INSTANCES, metadata={"parse": int})
     warm_pool_size: int = field(default=0, metadata={"parse": int})
+    warm_pool_min_size: int | None = field(default=None, metadata={"parse": int})
+    warm_pool_max_size: int | None = field(default=None, metadata={"parse": int})
+    warm_pool_window_seconds: float = field(default=DEFAULT_POOL_WINDOW_SECONDS, metadata={"parse": float})
+    warm_pool_min_samples: int = field(default=DEFAULT_POOL_MIN_SAMPLES, metadata={"parse": int})
+    warm_pool_cooldown_seconds: float = field(default=DEFAULT_POOL_COOLDOWN_SECONDS, metadata={"parse": float})
+    create_queue_size: int = field(default=0, metadata={"parse": int})
+    create_queue_timeout_seconds: float = field(default=DEFAULT_CREATE_QUEUE_TIMEOUT_SECONDS, metadata={"parse": float})
     budget_cpu_millis: int | None = field(default=None, metadata={"parse": _parse_budget})
     budget_memory_mib: int | None = field(default=None, metadata={"parse": _parse_budget})
     budget_pids: int | None = field(default=None, metadata={"parse": _parse_budget})
@@ -100,7 +136,11 @@ class ControlPlaneSettings:
 
     def __post_init__(self) -> None:
         """Check runtime selection, deadlines and maintenance options before startup."""
-        validate_warm_pool_size(self.warm_pool_size)
+        validate_pool_policy(
+            self.warm_pool_size, self.warm_pool_min_size, self.warm_pool_max_size,
+            self.warm_pool_window_seconds, self.warm_pool_min_samples, self.warm_pool_cooldown_seconds,
+        )
+        validate_create_queue(self.create_queue_size, self.create_queue_timeout_seconds)
         if self.runtime != "docker":
             raise ValueError("AGENT_SANDBOX_RUNTIME only supports docker")
         if type(self.auth_enabled) is not bool:

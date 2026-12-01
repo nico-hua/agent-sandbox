@@ -1,11 +1,12 @@
 """Background warm pool ownership, shutdown and refill scheduling."""
 
 import asyncio
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from control_plane.domain.maintenance import SandboxResourceInspection
+from control_plane.services.pool_policy import PoolPolicy
 from control_plane.services.warm_pool import WarmPool
 
 
@@ -21,7 +22,8 @@ async def test_warm_pool_shutdown_settles_prepare_before_returning():
         entered.set()
         await released.wait()
 
-    worker = WarmPool(store, AsyncMock(), AsyncMock(), 1, prepare)
+    worker = WarmPool(store, AsyncMock(), AsyncMock(), PoolPolicy(1), prepare,
+                      has_headroom=AsyncMock(), on_ready=Mock())
     await worker.start()
     await asyncio.wait_for(entered.wait(), 1)
     stop = asyncio.create_task(worker.stop())
@@ -54,7 +56,8 @@ async def test_warm_pool_prepare_failures_back_off_even_when_woken(monkeypatch):
         (first if len(attempts) == 1 else second).set()
         raise RuntimeError("unavailable")
 
-    worker = WarmPool(store, AsyncMock(), AsyncMock(), 1, prepare)
+    worker = WarmPool(store, AsyncMock(), AsyncMock(), PoolPolicy(1), prepare,
+                      has_headroom=AsyncMock(), on_ready=Mock())
     await worker.start()
     try:
         await asyncio.wait_for(first.wait(), 1)
@@ -98,7 +101,8 @@ async def test_warm_pool_drain_waits_for_late_creation_of_orphan(monkeypatch):
 
     runtime.inspect_resources.side_effect = inspect
     store.settle_creation.side_effect = settle
-    worker = WarmPool(store, runtime, AsyncMock(), 0, AsyncMock())
+    worker = WarmPool(store, runtime, AsyncMock(), PoolPolicy(0), AsyncMock(),
+                      has_headroom=AsyncMock(), on_ready=Mock())
     await worker.start()
     try:
         await asyncio.wait_for(first_scan.wait(), 1)
@@ -110,3 +114,32 @@ async def test_warm_pool_drain_waits_for_late_creation_of_orphan(monkeypatch):
         late_arrival.set()
         await worker.stop()
     assert [call.kwargs["cleaned"] for call in store.settle_creation.await_args_list] == [False, True]
+
+
+@pytest.mark.anyio
+async def test_adaptive_pool_worker_waits_at_zero_and_grows_under_same_run():
+    """A running worker at zero observes completed demand windows and calls the shared provisioner."""
+    now = 0.0
+    policy = PoolPolicy(0, minimum=0, maximum=1, monotonic=lambda: now, min_samples=1)
+    prepared = asyncio.Event()
+    store = AsyncMock()
+    store.get_pool_entries.return_value = []
+
+    async def prepare():
+        """Record the worker's observed target without submitting fake Docker operations."""
+        assert policy.target == 1
+        prepared.set()
+        return False
+
+    pool = WarmPool(store, AsyncMock(), AsyncMock(), policy, prepare,
+                    has_headroom=AsyncMock(return_value=True), on_ready=lambda: None)
+    await pool.start()
+    try:
+        policy.record(False)
+        now = 30.0
+        policy.record(False)
+        now = 60.0
+        pool.wake()
+        await asyncio.wait_for(prepared.wait(), 2)
+    finally:
+        await pool.stop()

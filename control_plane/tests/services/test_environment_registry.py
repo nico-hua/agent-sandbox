@@ -192,13 +192,13 @@ async def test_unregistered_name_fails_before_capacity_clock_ids_store_and_runti
         clock=forbidden, max_concurrent_creates=1,
     )
     if at_capacity:
-        service._creates_in_progress = 1
+        service._admission.in_progress = 1
     with pytest.raises(SandboxEnvironmentNotRegistered):
         await service.create(SandboxCreateOptions(environment="tools"))
     forbidden.assert_not_called()
     store.create.assert_not_awaited()
     runtime.create.assert_not_awaited()
-    assert service._creates_in_progress == int(at_capacity)
+    assert service._admission.in_progress == int(at_capacity)
 
 
 @pytest.mark.anyio
@@ -216,7 +216,7 @@ async def test_http_environment_registration_cannot_be_supplied_by_request(body)
         runtime, store=store, reaper_enabled=False,
         additional_environments={"tools": "tools:dev"},
     )
-    app.state.service._creates_in_progress = 2
+    app.state.service._admission.in_progress = 2
     forbidden = Mock(side_effect=AssertionError("identity or clock was read"))
     app.state.service._clock = forbidden
     app.state.service._id_factory = forbidden
@@ -345,7 +345,7 @@ async def test_custom_environment_failure_cleans_its_pending_transaction(tmp_pat
     assert spec.environment == "tools"
     assert await store.get(spec.sandbox_id) is None
     assert runtime.live_resources == set()
-    assert service._creates_in_progress == 0
+    assert service._admission.in_progress == 0
 
 
 @pytest.mark.anyio
@@ -368,7 +368,7 @@ async def test_custom_environment_cancellation_waits_for_runtime_rollback(tmp_pa
         await asyncio.wait_for(runtime.rollback_entered.wait(), timeout=3)
         task.cancel()
         await asyncio.sleep(0)
-        assert not task.done() and service._creates_in_progress == 1
+        assert not task.done() and service._admission.in_progress == 1
         spec, = runtime.specs
         assert spec.environment == "tools"
         assert (await store.get(spec.sandbox_id)).management_state == "pending"
@@ -376,7 +376,7 @@ async def test_custom_environment_cancellation_waits_for_runtime_rollback(tmp_pa
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, timeout=3)
         assert await store.get(spec.sandbox_id) is None
-        assert runtime.live_resources == set() and service._creates_in_progress == 0
+        assert runtime.live_resources == set() and service._admission.in_progress == 0
     finally:
         runtime.create_release.set()
         runtime.rollback_release.set()

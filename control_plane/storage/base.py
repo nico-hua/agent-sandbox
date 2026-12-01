@@ -36,6 +36,12 @@ class LifecycleStore(Protocol):
         """Read pool-owned identities and states, including detached cleanup obligations."""
         ...
 
+    async def pool_has_headroom(
+        self, proposed_target: int, *, max_instances: int, cost: ResourceCost, budget: ResourceBudget,
+    ) -> bool | None:
+        """Assess proposed growth in one snapshot; return None for an unknown reservation cost."""
+        ...
+
     async def is_pool_owned(self, sandbox_id: str) -> bool:
         """Check private ownership even after the lifecycle row disappears."""
         ...

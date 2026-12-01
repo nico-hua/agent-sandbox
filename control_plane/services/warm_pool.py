@@ -17,6 +17,7 @@ from control_plane.domain.sandbox import (
 )
 from control_plane.runtime.base_runtime import AgentHealthProbe, SandboxRuntime
 from control_plane.services.endpoint_access import verified_endpoint_token
+from control_plane.services.pool_policy import PoolPolicy
 from control_plane.services.sandbox_lifecycle import mark_deleting, remove_metadata
 from control_plane.services.sandbox_queries import identities_match
 from control_plane.storage.base import LifecycleStore
@@ -34,14 +35,17 @@ class WarmPool:
 
     def __init__(
         self, store: LifecycleStore, runtime: SandboxRuntime, agent_probe: AgentHealthProbe | None,
-        target: int, prepare: Callable[[], Awaitable[None]],
+        policy: PoolPolicy, prepare: Callable[[], Awaitable[bool]], *,
+        has_headroom: Callable[[int], Awaitable[bool | None]], on_ready: Callable[[], None],
     ) -> None:
         """Keep lazy dependencies; the owning application starts the worker under its RunLock."""
         self._store = store
         self._runtime = runtime
         self._probe = agent_probe
-        self._target = target
+        self._policy = policy
         self._prepare = prepare
+        self._has_headroom = has_headroom
+        self._on_ready = on_ready
         self._wake = asyncio.Event()
         self._stopping = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -51,7 +55,7 @@ class WarmPool:
         if self._task is not None:
             raise RuntimeError("warm pool is already running")
         await settle_task(asyncio.create_task(self._store.reset_pool_ready()), propagate_cancellation=True)
-        if self._target == 0:
+        if not self._policy.enabled:
             entries = await settle_task(
                 asyncio.create_task(self._store.get_pool_entries()), propagate_cancellation=True,
             )
@@ -86,6 +90,7 @@ class WarmPool:
             if refresh:
                 next_refresh = loop.time() + _REFRESH_INTERVAL
             try:
+                await self._policy.evaluate(self._has_headroom)
                 more = await self._reconcile(refresh=refresh)
             except Exception as error:
                 # Backend exceptions and URLs may contain private data. Log only the category.
@@ -98,11 +103,12 @@ class WarmPool:
                 continue
             if more or self._stopping.is_set():
                 continue
-            if not self._target:
+            if not self._policy.enabled:
                 return
             backoff = _MIN_BACKOFF
             try:
-                await asyncio.wait_for(self._wake.wait(), max(0, next_refresh - loop.time()))
+                delay = min(max(0, next_refresh - loop.time()), self._policy.seconds_until_evaluation())
+                await asyncio.wait_for(self._wake.wait(), delay)
             except TimeoutError:
                 pass
 
@@ -115,7 +121,7 @@ class WarmPool:
             if self._stopping.is_set():
                 return False
             try:
-                if state == "cleaning" or keep >= self._target:
+                if state == "cleaning" or keep >= self._policy.target:
                     if state != "cleaning" and not await self._store.set_pool_state(
                         sandbox_id, txn, expected_state=state, state="cleaning",
                     ):
@@ -138,9 +144,10 @@ class WarmPool:
                 # One uncertain transaction remains charged while independent entries can progress.
                 if first_failure is None:
                     first_failure = error
-        more = held < self._target and not self._stopping.is_set()
+        more = held < self._policy.target and not self._stopping.is_set()
         if more:
-            await self._prepare()
+            # Foreground contention is retried on a slot-release signal.
+            more = await self._prepare()
         if first_failure is not None:
             raise first_failure
         return more
@@ -158,7 +165,12 @@ class WarmPool:
                 # A prior process lost the acknowledgement; the complete, ready final inventory
                 # is positive evidence that every expected container creation reached Docker.
                 await self._store.activate(sandbox_id, txn, expected_version=record.version)
-            await self._store.set_pool_state(sandbox_id, txn, expected_state="preparing", state="ready")
+            try:
+                await self._store.set_pool_state(sandbox_id, txn, expected_state="preparing", state="ready")
+            finally:
+                # An acknowledgement can be lost after the write committed. A waiter
+                # always performs its own guarded SQLite claim after this notification.
+                self._on_ready()
         except Exception:
             # A lost ready acknowledgement or a concurrent claim must not be converted to deletion.
             await self._store.set_pool_state(sandbox_id, txn, expected_state="preparing", state="cleaning")

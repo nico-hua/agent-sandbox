@@ -37,6 +37,7 @@ from control_plane.storage.base import (
     LifecycleStoreError,
 )
 from control_plane.storage.sqlite.reservations import (
+    pool_has_headroom,
     reserve_capacity,
     settle_reservation,
 )
@@ -188,6 +189,23 @@ class SQLiteLifecycleStore:
             await asyncio.to_thread(self._create_sync, record, credential, max_instances, cost, budget, pool_target)
         else:
             await asyncio.to_thread(self._create_sync, record, credential, max_instances, cost, budget)
+
+    async def pool_has_headroom(
+        self, proposed_target: int, *, max_instances: int, cost: ResourceCost, budget: ResourceBudget,
+    ) -> bool | None:
+        """Read the ledger without acquiring a writer lock or placing a reservation."""
+        _validate_instance_limit(max_instances)
+        if type(proposed_target) is not int or not 1 <= proposed_target <= 1024:
+            raise ValueError("proposed_target must be an integer between 1 and 1024")
+        return await asyncio.to_thread(self._pool_has_headroom_sync, proposed_target, max_instances, cost, budget)
+
+    def _pool_has_headroom_sync(
+        self, proposed_target: int, max_instances: int, cost: ResourceCost, budget: ResourceBudget,
+    ) -> bool | None:
+        """Keep pool membership, managed slots and resource totals in a single snapshot."""
+        with self._connection() as connection:
+            connection.execute("BEGIN")
+            return pool_has_headroom(connection, proposed_target, max_instances, cost, budget)
 
     async def get_pool_entries(self) -> list[tuple[str, str, str]]:
         """List the exact identities owned by the pool for inventory and cleanup."""

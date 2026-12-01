@@ -206,7 +206,7 @@ async def test_unauthorized_does_not_read_body_or_invoke_business(path, monkeypa
 
     for name in ("create", "create_workspace", "renew", "_id_factory", "_transaction_id_factory", "_clock"):
         monkeypatch.setattr(app.state.service, name, forbidden)
-    app.state.service._creates_in_progress = 2
+    app.state.service._admission.in_progress = 2
     messages = []
 
     async def receive():
@@ -220,7 +220,7 @@ async def test_unauthorized_does_not_read_body_or_invoke_business(path, monkeypa
     await app({"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "scheme": "http", "method": "POST", "path": path, "raw_path": path.encode(), "query_string": b"", "headers": [], "server": ("test", 80), "client": ("test", 1)}, receive, send)
     assert messages[0]["status"] == 401
     assert app.state.runtime.calls == 0 and not database.parent.exists()
-    assert app.state.service._creates_in_progress == 2
+    assert app.state.service._admission.in_progress == 2
 
 
 @pytest.mark.anyio

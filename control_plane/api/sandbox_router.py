@@ -43,6 +43,7 @@ _PENDING_INSPECTION_REASONS = {
 def sandbox_router(
     service: SandboxService,
     sandbox_query_timeout: float,
+    *, create_queue_enabled: bool = False,
 ) -> APIRouter:
     """Register routes with read-only deadlines and Service-managed cancellation for writes."""
     router = APIRouter()
@@ -169,7 +170,15 @@ def sandbox_router(
             return error_response(400, "invalid sandbox creation options")
 
         try:
-            result = await service.create(options)
+            if create_queue_enabled:
+                async def wait_for_disconnect() -> None:
+                    """Listen after body parsing, while this request is occupying a queue seat."""
+                    while (await request.receive())["type"] != "http.disconnect":
+                        pass
+
+                result = await service.create(options, wait_for_disconnect=wait_for_disconnect)
+            else:
+                result = await service.create(options)
         except SandboxError as error:
             return domain_error_response(error)
         return success_response(

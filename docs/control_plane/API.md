@@ -194,13 +194,13 @@ curl -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" -i -X POST -H 'Content-Ty
 
 入口查询核验 Docker 中的原有代理和端口。创建成功表示资源已启动，后续可单独查询实例就绪。
 
-启用固定预热池后，普通创建请求可直接领取一个已通过认证探测的实例。有效规格须为 `basic`、1000 毫核、256 MiB、空出口域名、未指定工作区且实例认证已开启。显式传入这些默认值同样能命中，TTL 可任选合法值。池为空或规格不匹配时立即尝试冷创建。每个实例只交付一次，后续通过原 endpoint 接口取得凭据。未领取的实例不会出现在列表，按 ID 查询、访问 endpoint 或删除均返回 404。
+启用预热池后，普通创建请求可直接领取一个已通过认证探测的实例。有效规格须为 `basic`、1000 毫核、256 MiB、空出口域名、未指定工作区且实例认证已开启。显式传入这些默认值同样能命中，TTL 可任选合法值。池为空或规格不匹配时立即尝试冷创建。每个实例只交付一次，后续通过原 endpoint 接口取得凭据。未领取的实例不会出现在列表，按 ID 查询、访问 endpoint 或删除均返回 404。
 
 `created_at` 对冷创建是写入 pending 前的 UTC 时间，对预热实例是领取事务内记录的 UTC 时间。`expires_at = created_at + ttl_seconds`，默认加 1800 秒；两者均使用 RFC 3339 UTC 格式，例如上述以 `Z` 结尾的时间，非零微秒会保留。创建成功后，创建响应与后续查询返回相同初始时间；查询随后采用身份匹配的 SQLite 记录中的当前过期时间。创建和查询响应不新增资源字段，SQLite 按原事务保存各角色合计的资源预留；续期仅修改期限，不调整 CPU 或内存。
 
 冷创建和后台准备时，Service 先插入 `pending`、版本为 0 的 SQLite 生命周期记录，再调用 Runtime。数据库插入失败或 ID 冲突时不创建 Docker 资源；Runtime 成功后还需将同一事务原子确认为 `active`，版本递增，才能返回 200。确认失败或结果不明确时保留诊断记录，不返回创建成功。事务 ID、版本及 `management_state` 均为内部信息，不新增为 HTTP 响应字段。
 
-需要新建 Docker 资源时，Service 非阻塞申请创建额度。`.env` 中的 `AGENT_SANDBOX_MAX_CONCURRENT_CREATES` 配置单个 Service 同时处理的创建数量，默认 2，接受 1～16 的整数。满额立即返回 429，不排队，不生成 sandbox ID、不读取创建时钟，也不写入 pending 或调用 Runtime：
+需要新建 Docker 资源时，Service 非阻塞申请创建额度。`.env` 中的 `AGENT_SANDBOX_MAX_CONCURRENT_CREATES` 配置单个 Service 同时处理的创建数量，默认 2，接受 1～16 的整数。默认队列长度为 0，满额立即返回 429，不生成 sandbox ID、不读取创建时钟，也不写入 pending 或调用 Runtime：
 
 ```json
 {
@@ -209,6 +209,8 @@ curl -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" -i -X POST -H 'Content-Ty
   "data": null
 }
 ```
+
+配置有界队列后，冷创建槽满时所有合法创建请求都可以等待。冷创建槽按 FIFO 分配，就绪实例交给最早兼容的请求。排队期间不分配实例 ID，不占用工作区、凭据或资源预算。等待时限只覆盖排队阶段。队列已满返回 429 `sandbox creation queue full`，等待到期返回 429 `sandbox creation queue wait timed out`，两者均返回 `data: null`。请求被取消时会让出等待位置。参数与示例见[运行手册](RUNBOOK.md#自适应预热容量与前台队列)。
 
 额度覆盖 pending 写入、Runtime 创建、active 确认及失败或取消后的必要补偿；关键收尾完成后才释放，HTTP 等待取消不会提前释放。先校验请求体和创建规格，再检查创建额度。校验拒绝响应不含 `sandbox_id`。查询、健康、endpoint、续期、删除及回收不占创建额度。该限制不限制存量实例数、不预留 CPU/内存、不限制请求速率，也不协调其他 Service、应用、进程或 worker。
 
@@ -276,6 +278,8 @@ curl -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" -i -X DELETE "http://127.
 | ----------- | ------------------------------------------------------ | ------------------------------------------------------------- |
 | 400         | `invalid sandbox creation options`                   | JSON 语法或对象内容无效                                       |
 | 413         | `creation request body must not exceed 4096 bytes`   | 实际请求体超过 4096 字节                                      |
+| 429         | `sandbox creation queue full` | 前台等待队列已满 |
+| 429         | `sandbox creation queue wait timed out` | 等待槽位或兼容就绪实例超时 |
 | 429         | `sandbox resource budget exceeded` | 本次创建超过同库资源预算，或启用预算时存在未知成本 |
 | 429         | `sandbox instance limit exceeded` | 同库受管实例数已满 |
 | 429         | `sandbox creation capacity exceeded`                 | 正在处理的创建数量满额，立即拒绝且未分配 sandbox ID           |

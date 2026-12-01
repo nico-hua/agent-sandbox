@@ -1,18 +1,24 @@
 """Sandbox lifecycle entry points, admission and per-instance coordination."""
 
 import asyncio
+import logging
 import secrets
-from collections.abc import AsyncIterator, Callable, Collection
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
+from functools import partial
 
-from control_plane.common.async_tasks import settle_task, wait_for_task
+from control_plane.common.async_tasks import settle_task, wait_for_completion, wait_for_task
 from control_plane.config.defaults import (
+    DEFAULT_CREATE_QUEUE_TIMEOUT_SECONDS,
     DEFAULT_MAX_CONCURRENT_CREATES,
     DEFAULT_MAX_INSTANCES,
+    DEFAULT_POOL_COOLDOWN_SECONDS,
+    DEFAULT_POOL_MIN_SAMPLES,
+    DEFAULT_POOL_WINDOW_SECONDS,
 )
-from control_plane.config.settings import validate_warm_pool_size
 from control_plane.domain.endpoint import SandboxEndpoint, SandboxServiceEndpoint
 from control_plane.domain.errors import (
     DockerUnavailable,
@@ -20,6 +26,7 @@ from control_plane.domain.errors import (
     SandboxDeleteConflict,
     SandboxDeleteFailed,
     SandboxError,
+    SandboxInstanceLimitExceeded,
     SandboxMetadataCleanupFailed,
     SandboxMetadataConflict,
     SandboxMetadataUnavailable,
@@ -28,6 +35,7 @@ from control_plane.domain.errors import (
     SandboxPauseFailed,
     SandboxQueryFailed,
     SandboxRenewConflict,
+    SandboxResourceBudgetExceeded,
     SandboxResumeConflict,
     SandboxResumeFailed,
     WorkspaceDeleteProtected,
@@ -40,7 +48,7 @@ from control_plane.domain.maintenance import (
     SandboxReapResult,
     SandboxResourceInspection,
 )
-from control_plane.domain.resources import ResourceBudget
+from control_plane.domain.resources import ResourceBudget, creation_cost
 from control_plane.domain.sandbox import (
     BUILTIN_ENVIRONMENTS,
     MAX_CUSTOM_ENVIRONMENTS,
@@ -56,7 +64,9 @@ from control_plane.domain.sandbox import (
 )
 from control_plane.domain.workspace import WorkspaceListPage, WorkspaceRecord
 from control_plane.runtime.base_runtime import AgentHealthProbe, SandboxRuntime
+from control_plane.services.create_queue import CreateAdmission
 from control_plane.services.endpoint_access import EndpointAccess
+from control_plane.services.pool_policy import PoolPolicy
 from control_plane.services.sandbox_creation import (
     SandboxCreation,
     build_spec,
@@ -82,6 +92,9 @@ from control_plane.storage.base import (
     LifecycleStore,
     LifecycleStoreConflict,
 )
+
+
+_LOG = logging.getLogger(__name__)
 
 
 def _utc_now() -> datetime:
@@ -110,6 +123,14 @@ class SandboxService:
         max_instances: int = DEFAULT_MAX_INSTANCES,
         resource_budget: ResourceBudget = ResourceBudget(),
         warm_pool_size: int = 0,
+        warm_pool_min_size: int | None = None,
+        warm_pool_max_size: int | None = None,
+        warm_pool_window_seconds: float = DEFAULT_POOL_WINDOW_SECONDS,
+        warm_pool_min_samples: int = DEFAULT_POOL_MIN_SAMPLES,
+        warm_pool_cooldown_seconds: float = DEFAULT_POOL_COOLDOWN_SECONDS,
+        create_queue_size: int = 0,
+        create_queue_timeout_seconds: float = DEFAULT_CREATE_QUEUE_TIMEOUT_SECONDS,
+        monotonic: Callable[[], float] = time.monotonic,
         environment_names: Collection[str] | None = None,
         instance_auth_enabled: bool = True,
     ) -> None:
@@ -122,7 +143,6 @@ class SandboxService:
             raise ValueError("instance_auth_enabled must be a boolean")
         if type(resource_budget) is not ResourceBudget:
             raise ValueError("resource_budget must be a ResourceBudget")
-        validate_warm_pool_size(warm_pool_size)
         self._instance_auth_enabled = instance_auth_enabled
         names = BUILTIN_ENVIRONMENTS if environment_names is None else environment_names
         if (
@@ -134,8 +154,6 @@ class SandboxService:
         for name in copied_names:
             _validate_environment(name)
         self._environment_names = frozenset(copied_names)
-        self._max_concurrent_creates = max_concurrent_creates
-        self._creates_in_progress = 0
         self._instance_operations: dict[str, tuple[asyncio.Lock, int]] = {}
         self._creation_lock_owners: ContextVar[frozenset[str]] = ContextVar(
             "creation_lock_owners", default=frozenset(),
@@ -156,23 +174,45 @@ class SandboxService:
         self._queries = SandboxQueries(runtime, store, self._workspaces, agent_probe, max_instances)
         self._endpoint_access = EndpointAccess(runtime, store, self._queries)
         self._maintenance = SandboxMaintenance(runtime, store, self._workspaces, self._now, self._reap_candidate)
-        self._pool_target = warm_pool_size if instance_auth_enabled else 0
+        policy = PoolPolicy(
+            warm_pool_size, minimum=warm_pool_min_size, maximum=warm_pool_max_size,
+            monotonic=monotonic, window_seconds=warm_pool_window_seconds,
+            min_samples=warm_pool_min_samples, cooldown_seconds=warm_pool_cooldown_seconds,
+        )
+        self._policy = policy if instance_auth_enabled else PoolPolicy(0)
         self._pool_started = False
-        self._warm_pool = WarmPool(store, runtime, agent_probe, self._pool_target, self._prepare_pool_instance)
+        profile = SandboxCreateOptions()
+        pool_cost = creation_cost(profile.resources, profile.network)
+        self._admission = CreateAdmission(
+            max_concurrent_creates, create_queue_size, create_queue_timeout_seconds, lambda: self._warm_pool.wake(),
+        )
+        self._warm_pool = WarmPool(
+            store, runtime, agent_probe, self._policy, self._prepare_pool_instance,
+            has_headroom=lambda target: store.pool_has_headroom(
+                target, max_instances=max_instances, cost=pool_cost, budget=resource_budget,
+            ),
+            on_ready=self._admission.ready_available,
+        )
 
     async def start_warm_pool(self) -> None:
         """Invalidate old readiness under the application run lock before enabling claims."""
         await self._warm_pool.start()
+        self._admission.start()
         self._pool_started = True
 
     async def stop_warm_pool(self) -> None:
         """Stop handoffs before settling the background worker."""
         self._pool_started = False
+        self._admission.stop()
         await self._warm_pool.stop()
 
-    async def _prepare_pool_instance(self) -> None:
+    async def _prepare_pool_instance(self) -> bool:
         """Provision one private default sandbox through the same creation admission."""
-        await self._create_with_admission(SandboxCreateOptions(), pool_target=self._pool_target)
+        try:
+            await self._create_with_admission(SandboxCreateOptions(), pool_target=self._policy.target)
+        except SandboxCreateCapacityExceeded:
+            return False
+        return True
 
     async def ping(self) -> None:
         """Check backend availability and propagate its domain errors."""
@@ -201,42 +241,56 @@ class SandboxService:
         """Delete an unoccupied independent workspace through the shared business entry."""
         await self._workspaces.delete_workspace(workspace_id)
 
-    async def create(self, options: SandboxCreateOptions | None = None) -> SandboxCreateResult:
-        """Validate then admit without queueing, holding capacity through all transaction cleanup."""
+    async def create(
+        self, options: SandboxCreateOptions | None = None, *,
+        wait_for_disconnect: Callable[[], Awaitable[None]] | None = None,
+    ) -> SandboxCreateResult:
+        """Validate options, prefer a compatible ready lease, then obtain a foreground cold slot."""
         options = validate_creation_options(options, self._environment_names)
-        if self._pool_started and self._pool_target and options == SandboxCreateOptions(ttl_seconds=options.ttl_seconds):
-            # The TTL belongs to the incoming lease; every other effective
-            # option must match the single supported preparation profile.
-            claim = asyncio.create_task(self._store.claim_pool(self._now, options.ttl_seconds))
-            try:
-                record = await settle_task(claim, propagate_cancellation=True)
-            except asyncio.CancelledError:
-                # A committed claim is user-owned even after a lost response.
-                self._warm_pool.wake()
-                raise
-            except Exception as error:
-                # The write may have committed before SQLite lost its acknowledgement.
-                self._warm_pool.wake()
-                raise SandboxMetadataUnavailable() from error
-            if record is not None:
-                self._warm_pool.wake()
-                return SandboxCreateResult(record.sandbox_id, "started", record.claimed_at, record.expires_at)
-        return await self._create_with_admission(options)
+        compatible = (
+            self._pool_started and self._policy.enabled
+            and options == SandboxCreateOptions(ttl_seconds=options.ttl_seconds)
+        )
+        probe = partial(self._claim_ready, options.ttl_seconds) if compatible else None
+        result = await self._admission.acquire(probe, self._policy.record, wait_for_disconnect)
+        if result is not None:
+            return result
+        try:
+            return await self._create_admitted(options, pool_target=0)
+        except (SandboxInstanceLimitExceeded, SandboxResourceBudgetExceeded) as error:
+            reason = "instance_limit" if isinstance(error, SandboxInstanceLimitExceeded) else "resource_budget"
+            _LOG.info("create_rejected reason=%s queue_depth=%d", reason, self._admission.depth)
+            raise
+        finally:
+            self._admission.release()
 
-    async def _create_with_admission(self, options: SandboxCreateOptions, *, pool_target: int = 0) -> SandboxCreateResult:
-        """Limit concurrent Docker provisions across pool and foreground callers."""
-        # There is no await between checking and claiming: competing tasks on
-        # this Service's event loop cannot interleave admission. This is not a
-        # cross-thread, process or worker capacity guarantee.
-        if self._creates_in_progress >= self._max_concurrent_creates:
-            raise SandboxCreateCapacityExceeded()
-        self._creates_in_progress += 1
+    async def _claim_ready(self, ttl_seconds: int, sample: bool) -> SandboxCreateResult | None:
+        """Settle a submitted handoff and count the first ready opportunity once per request."""
+        claim = asyncio.create_task(self._store.claim_pool(self._now, ttl_seconds))
+        cancellation = await wait_for_completion(claim)
+        try:
+            record = claim.result()
+        except Exception as error:
+            # A missing SQLite acknowledgement may follow a committed transfer.
+            self._warm_pool.wake()
+            raise SandboxMetadataUnavailable() from error
+        if sample:
+            self._policy.record(record is not None)
+        if record is not None:
+            self._warm_pool.wake()
+        if cancellation is not None:
+            raise cancellation
+        if record is None:
+            return None
+        return SandboxCreateResult(record.sandbox_id, "started", record.claimed_at, record.expires_at)
+
+    async def _create_with_admission(self, options: SandboxCreateOptions, *, pool_target: int) -> SandboxCreateResult:
+        """Run one background preparation only after outstanding foreground requests get priority."""
+        self._admission.acquire_background()
         try:
             return await self._create_admitted(options, pool_target=pool_target)
         finally:
-            # Existing helpers settle critical workers and compensation before
-            # returning or raising, including repeated caller cancellation.
-            self._creates_in_progress -= 1
+            self._admission.release()
 
     async def _create_admitted(self, options: SandboxCreateOptions, *, pool_target: int) -> SandboxCreateResult:
         """Guard pool ownership and independent mounts through creation and compensation."""

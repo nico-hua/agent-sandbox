@@ -35,6 +35,8 @@ docs/              文档导航、设计、协议、运行手册和进度
 | `domain/{errors,validation}.py` | 领域异常和共用字段校验 |
 | `services/sandbox_service.py` | 生命周期统一入口、创建准入、实例锁及状态协调 |
 | `services/sandbox_creation.py` | pending 预写、资源创建、active 确认和按原事务补偿 |
+| `services/pool_policy.py` | 固定及自适应目标、单调时钟窗口、预算与冷却决策 |
+| `services/create_queue.py` | 前台 FIFO 等待、就绪通知和共享的创建并发名额 |
 | `services/warm_pool.py` | 单任务补池、入口认证复核与未交付实例的清理重试 |
 | `services/sandbox_lifecycle.py` | 手动删除、回收和创建补偿共用的元数据删除守卫 |
 | `services/sandbox_queries.py` | 公开摘要分页、运行时与元数据核对、Agent 就绪探测 |
