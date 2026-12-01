@@ -72,6 +72,7 @@ def _assemble_application(
         max_concurrent_creates=settings.max_concurrent_creates,
         max_instances=settings.max_instances,
         environment_names=environment_names,
+        instance_auth_enabled=settings.instance_auth_enabled,
     )
     lifespan_running = False
 

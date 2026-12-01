@@ -336,7 +336,7 @@ def creation_labels(spec: SandboxSpec, role: str) -> dict[str, str]:
     """Build creation metadata independently of the runtime's label serializer."""
     return {
         **spec.labels_for(role),
-        "io.agent-sandbox.endpoint-auth-version": "1",
+        "io.agent-sandbox.endpoint-auth-version": "1" if spec.instance_auth_enabled else "disabled-v1",
         "io.agent-sandbox.endpoint-services-version": "1",
         "io.agent-sandbox.network-version": "1",
         "io.agent-sandbox.allow-domains": json.dumps(list(spec.network.allow_domains), separators=(",", ":")),

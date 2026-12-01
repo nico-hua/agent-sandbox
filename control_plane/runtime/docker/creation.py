@@ -10,6 +10,7 @@ import docker
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound
 from requests import exceptions as requests_exceptions
 
+from control_plane.domain.endpoint import AUTH_DISABLED_VERSION
 from control_plane.domain.errors import (
     CleanupIssue,
     CreationFailureInfo,
@@ -37,6 +38,7 @@ from control_plane.runtime.docker.resources import (
     ENDPOINT_AUTH_LABEL,
     ENDPOINT_SERVICES_LABEL,
     NETWORK_VERSION_LABEL,
+    PROXY_AUTH_DISABLED_IMAGE_LABEL,
     PROXY_AUTH_IMAGE_LABEL,
     PROXY_SERVICES_IMAGE_LABEL,
     _inspect_owned,
@@ -83,7 +85,7 @@ def _creation_labels(spec: SandboxSpec, role: ResourceKind) -> dict[str, str]:
     if spec.workspace is not None:
         labels.update(binding_labels(spec.workspace))
     labels.update({
-        ENDPOINT_AUTH_LABEL: "1",
+        ENDPOINT_AUTH_LABEL: "1" if spec.instance_auth_enabled else AUTH_DISABLED_VERSION,
         ENDPOINT_SERVICES_LABEL: "1",
         NETWORK_VERSION_LABEL: "1",
         ALLOW_DOMAINS_LABEL: json.dumps(list(spec.network.allow_domains), separators=(",", ":")),
@@ -119,7 +121,7 @@ class DockerCreationTransaction:
         """Create in dependency order and roll back recorded exact identities on failure."""
         if spec.environment not in self._environment_images:
             raise SandboxEnvironmentNotRegistered()
-        if spec.access_token is None:
+        if spec.instance_auth_enabled != (spec.access_token is not None):
             raise SandboxCreateFailed()
         selected_image = self._environment_images[spec.environment]
         try:
@@ -148,9 +150,13 @@ class DockerCreationTransaction:
                     verify_workspace_references(client, workspace_record(spec.workspace), require_unused=True)
                 proxy_image = client.images.get(PROXY_IMAGE)
                 proxy_image_id = proxy_image.id
-                if (not isinstance(proxy_image_id, str) or not proxy_image_id
-                    or (proxy_image.attrs.get("Config", {}).get("Labels") or {}).get(PROXY_AUTH_IMAGE_LABEL) != "1"
-                    or (proxy_image.attrs.get("Config", {}).get("Labels") or {}).get(PROXY_SERVICES_IMAGE_LABEL) != "1"):
+                proxy_capabilities = proxy_image.attrs.get("Config", {}).get("Labels") or {}
+                if (
+                    not isinstance(proxy_image_id, str) or not proxy_image_id
+                    or proxy_capabilities.get(PROXY_AUTH_IMAGE_LABEL) != "1"
+                    or proxy_capabilities.get(PROXY_SERVICES_IMAGE_LABEL) != "1"
+                    or (not spec.instance_auth_enabled and proxy_capabilities.get(PROXY_AUTH_DISABLED_IMAGE_LABEL) != "1")
+                ):
                     raise SandboxImageUnavailable()
                 egress_image_id = None
                 if spec.network.allow_domains:
@@ -305,12 +311,12 @@ class DockerCreationTransaction:
                     port_bindings={8080: ("127.0.0.1", None)},
                 )
                 phase = "create_proxy"
+                proxy_environment = {"SANDBOX_PROXY_AUTH_VERSION": proxy_labels[ENDPOINT_AUTH_LABEL]}
+                if spec.access_token is not None:
+                    proxy_environment["SANDBOX_ACCESS_TOKEN"] = spec.access_token
                 proxy_response = client.api.create_container(
                     image=proxy_image_id,
-                    environment={
-                        "SANDBOX_ACCESS_TOKEN": spec.access_token,
-                        "SANDBOX_PROXY_AUTH_VERSION": "1",
-                    },
+                    environment=proxy_environment,
                     name=spec.proxy_name,
                     labels=proxy_labels,
                     user="nginx",

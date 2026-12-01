@@ -105,7 +105,7 @@ def test_dotenv_defaults_and_types(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("variable,value", [
-    ("AUTH_ENABLED", "maybe"), ("MAX_INSTANCES", "7.5"),
+    ("AUTH_ENABLED", "maybe"), ("INSTANCE_AUTH_ENABLED", "0"), ("MAX_INSTANCES", "7.5"),
     ("ADDITIONAL_ENVIRONMENTS", "[]"), ("ADDITIONAL_ENVIRONMENTS", "invalid-json"),
 ])
 def test_invalid_dotenv_values_report_field_without_echoing_input(monkeypatch, tmp_path, variable, value):
@@ -169,3 +169,13 @@ assert app.state.lifecycle_store.database_path == Path(sys.argv[1])
                             cwd=Path(__file__).resolve().parents[3], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
     assert not (tmp_path / "absent").exists()
+
+
+@pytest.mark.parametrize("raw,enabled", [("", True), ("TRUE", True), ("false", False)])
+def test_instance_auth_uses_trusted_dotenv_only(monkeypatch, tmp_path, raw, enabled):
+    """Only an explicit file setting may disable authentication for new instances."""
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"AGENT_SANDBOX_INSTANCE_AUTH_ENABLED={raw}\n", encoding="utf-8")
+    monkeypatch.setattr(config, "ENV_FILE", env_file)
+    monkeypatch.setenv("AGENT_SANDBOX_INSTANCE_AUTH_ENABLED", "false")
+    assert config.ControlPlaneSettings.from_env().instance_auth_enabled is enabled

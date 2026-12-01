@@ -198,3 +198,22 @@ async def test_legacy_endpoint_error_is_no_store_and_query_remains_supported():
         assert queried.status_code == 200
         assert "access_token" not in success_data(queried)
         assert (await client.delete(f"/v1/sandboxes/{SBX}")).status_code == 200
+
+
+@pytest.mark.anyio
+async def test_disabled_entry_requires_lifecycle_row_after_empty_credential_read(monkeypatch):
+    """A credential lookup racing with deletion cannot authorize an anonymous endpoint."""
+    store, runtime = FakeLifecycleStore(), CredentialRuntime()
+    service = SandboxService(runtime, store, instance_auth_enabled=False)
+    result = await service.create()
+    read = store.get_credential
+
+    async def delete_before_read(sandbox_id, transaction_id):
+        """Model completed deletion between runtime inspection and credential lookup."""
+        record = await store.get(sandbox_id)
+        await store.delete(sandbox_id, transaction_id, expected_version=record.version)
+        return await read(sandbox_id, transaction_id)
+
+    monkeypatch.setattr(store, "get_credential", delete_before_read)
+    with pytest.raises(SandboxEndpointAuthUnavailable):
+        await service.get_endpoint(result.sandbox_id)

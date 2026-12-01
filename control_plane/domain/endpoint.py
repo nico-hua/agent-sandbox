@@ -6,6 +6,8 @@ from datetime import datetime
 
 from control_plane.domain.validation import _validate_integer
 
+AUTH_DISABLED_VERSION = "disabled-v1"
+
 
 def _validate_access_token(token: str) -> None:
     """Require the bounded URL-safe representation of a 32-byte random credential."""
@@ -54,19 +56,21 @@ def _validate_service_port(port: int) -> None:
 
 @dataclass(frozen=True)
 class SandboxServiceEndpoint:
-    """Deliver an authenticated local service route without implying application readiness."""
+    """Deliver the verified local service route and its original authentication mode."""
 
     sandbox_id: str
     port: int
     url: str
     auth_required: bool
-    access_token: str = field(repr=False)
+    access_token: str | None = field(repr=False)
 
     def __post_init__(self) -> None:
         """Reject ambiguous addresses or credentials before they can be delivered to a caller."""
         _validate_service_port(self.port)
         match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/services/" + str(self.port) + "/", self.url)
-        if match is None or int(match[1]) > 65535 or self.auth_required is not True:
+        if match is None or int(match[1]) > 65535 or type(self.auth_required) is not bool:
             raise ValueError("invalid service connection")
-        if type(self.access_token) is not str or re.fullmatch(r"[A-Za-z0-9_-]{43}", self.access_token) is None:
-            raise ValueError("invalid service credential")
+        if self.auth_required:
+            _validate_access_token(self.access_token)
+        elif self.access_token is not None:
+            raise ValueError("disabled authentication requires an absent credential")

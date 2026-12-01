@@ -2,7 +2,7 @@
 
 Python SDK 将现有控制面 HTTP API 与实例 Agent HTTP API 封装为同步调用。分发包名为 `agent-sandbox-sdk`，导入名为 `agent_sandbox`，需要 Python 3.12+。运行时仅依赖 HTTPX 与标准库，不导入控制面、Docker SDK 或 FastAPI；客户端不连接 Docker，也不提供 CLI、异步接口、SSE、后台命令、持久化、自动续期或自动资源回收。
 
-HTTP 契约以 [Control Plane API](../control_plane/API.md) 和 [Sandbox Agent API](../sandbox_agent/API.md) 为准。SDK 不改变服务端状态、字段、错误码或隔离边界。控制面开启认证时要求单管理员 Bearer API key。数据面 endpoint 与实例专属 Bearer token 由控制面返回，SDK 使用该 token 访问实例入口代理。仍限可信本机开发；实例 token 不提供多租户身份，内部 Agent 仍需依赖网络边界保护。
+HTTP 契约以 [Control Plane API](../control_plane/API.md) 和 [Sandbox Agent API](../sandbox_agent/API.md) 为准。SDK 不改变服务端状态、字段、错误码或隔离边界。控制面开启认证时要求单管理员 Bearer API key。控制面返回数据面入口和认证方式。SDK 向受保护实例发送专属 Bearer Token，对显式匿名实例省略认证头。仍限可信本机开发；实例 token 不提供多租户身份，内部 Agent 仍需依赖网络边界保护。
 
 ## 安装与最小调用
 
@@ -94,8 +94,8 @@ SDK 接受自定义环境名称，由服务端注册表判断是否可用，不�
 | `SandboxInfo` | `sandbox_id`、`status`、`created_at`、`expires_at`、可选 `reason`、`message`、`workspace_id` |
 | `SandboxManagementSummary` | `sandbox_id`、`management_state`、UTC `created_at` / `expires_at`、可空 `workspace_id` |
 | `SandboxListPage` | 不可变 tuple `items`、可空 `next_cursor`、`managed_count`、`max_instances` |
-| `EndpointConnection` | `sandbox_id`、`url`、严格为 `True` 的 `auth_required`、不参与 `repr` 的 `access_token` |
-| `ServiceConnection` | `sandbox_id`、整数 `port`、含末尾斜杠的服务前缀 `url`、严格为 `True` 的 `auth_required`、不参与 `repr` 的 `access_token` |
+| `EndpointConnection` | `sandbox_id`、`url`、布尔型 `auth_required`、不参与 `repr` 的可空 `access_token` |
+| `ServiceConnection` | `sandbox_id`、整数 `port`、含末尾斜杠的服务前缀 `url`、布尔型 `auth_required`、不参与 `repr` 的可空 `access_token` |
 | `WorkspaceInfo` | `workspace_id`、`status`、`created_at`、可空 `sandbox_id` |
 | `CommandResult` | 整数 `exit_code`、文本 `stdout` 与 `stderr` |
 | `RenewalResult` | `sandbox_id`、`expires_at` |
@@ -131,7 +131,7 @@ SDK 严格校验 ID、UTC 微秒时间、管理状态、可空工作区、计数
 
 `sandbox.get_service_connection(3000)` 只向控制面发送一次 `GET /v1/sandboxes/{sandbox_id}/services/3000/endpoint`，使用管理员 key，返回已校验的服务连接；不检查应用是否监听，不发起应用 HTTP 请求，不缓存入口或凭据，也不重试。应用端口必须是真正的整数 1024～65535，排除 Agent 保留的 8080；非法值在请求前抛出 `ValueError`。`get_connection()` 和 `get_endpoint()` 继续表示原 Agent 入口。
 
-响应必须匹配请求的实例 ID 和端口，URL 必须精确为 `http://127.0.0.1:<入口端口>/services/<应用端口>/`，入口端口为 1～65535。不接受用户凭据、query、fragment、编码变体、额外路径或缺少末尾斜杠。`auth_required` 必须为 `true`，token 必须为 43 位 ASCII `[A-Za-z0-9_-]`；异常响应抛出 `ProtocolError`。`ServiceConnection` 不可变且 `repr` 隐藏 token，与 Agent 使用的 `EndpointConnection` 是独立模型。
+响应必须匹配请求的实例 ID 和端口，URL 必须精确为 `http://127.0.0.1:<入口端口>/services/<应用端口>/`，入口端口为 1～65535。不接受用户凭据、query、fragment、编码变体、额外路径或缺少末尾斜杠。`auth_required` 为 `true` 时，Token 必须为 43 位 ASCII `[A-Za-z0-9_-]`；为 `false` 时，`access_token` 必须显式为 `null`；异常响应抛出 `ProtocolError`。`ServiceConnection` 不可变且 `repr` 隐藏 token，与 Agent 使用的 `EndpointConnection` 是独立模型。
 
 先准备一个使用新版 Agent 镜像、已创建并就绪的 Python 实例（`client.create_sandbox(environment="python")`，再 `sandbox.wait_ready()`）；已有镜像和实例不会自动升级，独立验证镜像可经可信环境注册选择。以下使用现有 Agent 后台命令接口启动有期限的标准库 HTTP 服务；SDK 目前没有后台任务封装。服务监听 `0.0.0.0:3000`，默认目录为 workspace，不安装依赖：
 
@@ -142,7 +142,7 @@ agent = sandbox.get_connection()
 with httpx.Client(trust_env=False, follow_redirects=False, timeout=5.0) as execution:
     submitted = execution.post(
         agent.url + "/v1/commands",
-        headers={"Authorization": "Bearer " + agent.access_token},
+        headers={"Authorization": "Bearer " + agent.access_token} if agent.auth_required else {},
         json={"argv": ["python3", "-u", "-m", "http.server", "3000", "--bind", "0.0.0.0"],
               "timeout_ms": 600000, "max_output_bytes_per_stream": 65536},
     )
@@ -159,12 +159,12 @@ connection = sandbox.get_service_connection(3000)
 with httpx.Client(trust_env=False, follow_redirects=False, timeout=5.0) as application:
     response = application.get(
         connection.url,
-        headers={"Authorization": "Bearer " + connection.access_token},
+        headers={"Authorization": "Bearer " + connection.access_token} if connection.auth_required else {},
     )
     response.raise_for_status()
 ```
 
-示例服务显式设置 10 分钟期限；后台允许最多 24 小时，缺省 5 分钟，同步与 SSE 默认及上限均为 30 秒。短 HTTP timeout 仅约束提交/查询传输，不会限制已接受任务的期限。长任务持续占用共享执行额度，请控制访问日志量，输出超限仍终止任务。提前停止时，向 `agent.url + "/v1/commands/" + command_id + "/cancel"` 发送带该实例 token 的 POST；取消成功返回 HTTP 200。快照中的 `data.status` 若仍为 `running`，表示取消已请求，需查询终态确认收尾。完成后沿前述 `finally` 显式删除本次实例，不自动销毁其它资源。sandbox TTL 独立生效，续期不延长任务期限，暂停不重置期限；重启服务需要再次明确提交，不自动恢复。
+示例服务显式设置 10 分钟期限；后台允许最多 24 小时，缺省 5 分钟，同步与 SSE 默认及上限均为 30 秒。短 HTTP timeout 仅约束提交/查询传输，不会限制已接受任务的期限。长任务持续占用共享执行额度，请控制访问日志量，输出超限仍终止任务。提前停止时，向 `agent.url + "/v1/commands/" + command_id + "/cancel"` 按该实例的认证方式发送 POST；取消成功返回 HTTP 200。快照中的 `data.status` 若仍为 `running`，表示取消已请求，需查询终态确认收尾。完成后沿前述 `finally` 显式删除本次实例，不自动销毁其它资源。sandbox TTL 独立生效，续期不延长任务期限，暂停不重置期限；重启服务需要再次明确提交，不自动恢复。
 
 这里的 token 是原实例执行凭据，也能授权该实例的 Agent 命令和文件访问；它不是只读或仅限此端口的凭据，不应交付不可信应用用户。示例只按次添加 Authorization，调用方需自行限制目标 URL、处理响应和错误，并保持禁止环境代理与自动重定向，避免凭据转发到其他目标。应用只监听容器内 `127.0.0.1` 时入口无法连接。
 
@@ -172,7 +172,7 @@ with httpx.Client(trust_env=False, follow_redirects=False, timeout=5.0) as appli
 
 ## 命令、文件与就绪限制
 
-每次命令或文件操作都通过 `get_connection()` 重新查询控制面 endpoint 和实例凭据，然后附加 `Authorization: Bearer <access_token>` 发送一次数据请求；不缓存入口或 token，不跨实例复用凭据，也不替调用方重试。`get_endpoint()` 保持返回 URL 字符串，但直接调用入口仍需使用 `get_connection()` 提供的 token。实例 token 只放在请求 header，不进入 URL、普通 query、命令正文或 env。入口必须是 `http://127.0.0.1:<port>`，仅允许可选的根路径斜线，端口为 1～65535，不接受 URL 用户凭据、其它主机、额外路径、查询或片段。endpoint 响应必须显式包含 `auth_required: true` 与精确 43 位 ASCII `[A-Za-z0-9_-]` 的 `access_token`；缺失、`false` 或格式异常立即抛出 `ProtocolError`，不发送匿名请求。旧实例入口无认证时返回 409，须重建。凭据不可读取或完整性校验失败返回 503，SDK 终止该次调用。
+每次命令或文件操作都通过 `get_connection()` 重新查询控制面 endpoint 和实例凭据，然后按 `auth_required` 决定是否附加 `Authorization: Bearer <access_token>` 并发送一次数据请求；不缓存入口或 token，不跨实例复用凭据，也不替调用方重试。`get_endpoint()` 保持返回 URL 字符串，直接调用受保护入口时使用 `get_connection()` 提供的 token。实例 token 只放在请求 header，不进入 URL、普通 query、命令正文或 env。入口必须是 `http://127.0.0.1:<port>`，仅允许可选的根路径斜线，端口为 1～65535，不接受 URL 用户凭据、其它主机、额外路径、查询或片段。endpoint 响应必须同时包含 `auth_required` 和 `access_token`。接受的组合是 `true` 和 43 位有效 Token，或 `false` 和 JSON `null`。字段缺失、类型或组合不符时抛出 `ProtocolError`。旧实例入口无认证时返回 409，须重建。凭据不可读取或完整性校验失败返回 503，SDK 终止该次调用。
 
 `run()` 返回普通文本字符串 `stdout`、`stderr`，`stdin` 接收字符串。省略 `timeout_ms` 时，Agent 使用 30000 ms 的同步命令期限。SDK 将 HTTP 读取阶段的超时至少扩展到有效命令期限加 5 秒（缺省至少 35 秒），连接、写入与池等待仍受配置限制。Agent 命令超时以 HTTP 504 和 `command execution timed out` 响应，SDK 将其转换为 `APIError`。输出上限通过 `max_output_bytes_per_stream` 传给 Agent，由服务端校验范围。
 
@@ -263,4 +263,4 @@ SDK_TEST_API_KEY="$AGENT_SANDBOX_API_KEY" \
 uv run --locked pytest -m sdk_integration -v
 ```
 
-测试先通过公开 SDK 验证无 key 和错误 key 均返回 401，再用有效 key 创建 W→A→B，覆盖二进制文件、非零命令退出码、占用冲突、暂停/恢复、就绪与续期，以及持久文件复用。真实 HTTP transport 仅记录 Agent 命令/文件请求计数、Authorization 存在性及是否误用了管理员凭据的布尔值，要求实例认证存在且与管理员 key 不同，不保存 header 值；另通过命令退出码验证用户进程没有 `AGENT_SANDBOX_API_KEY` 或 `SANDBOX_ACCESS_TOKEN`，不输出环境或 token。只删除本次已知创建的 ID，清理失败报告剩余 ID 并保留原始失败。SDK 测试不会启动服务或查询 Docker；维护者需在测试前后独立核对 Docker 基线，确认既有资源未改变。
+测试先通过公开 SDK 验证无 key 和错误 key 均返回 401，再用有效 key 创建 W→A→B，覆盖二进制文件、非零命令退出码、占用冲突、暂停/恢复、就绪与续期，以及持久文件复用。真实 HTTP transport 仅记录 Agent 命令/文件请求计数、Authorization 存在性及是否误用了管理员凭据的布尔值，按实例的 `auth_required` 核验认证头是否应出现，并检查其中没有管理员 key，不保存 header 值；另通过命令退出码验证用户进程没有 `AGENT_SANDBOX_API_KEY` 或 `SANDBOX_ACCESS_TOKEN`，不输出环境或 token。只删除本次已知创建的 ID，清理失败报告剩余 ID 并保留原始失败。SDK 测试不会启动服务或查询 Docker；维护者需在测试前后独立核对 Docker 基线，确认既有资源未改变。

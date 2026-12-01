@@ -149,6 +149,7 @@ class SandboxSpec:
     network: SandboxNetwork = field(default_factory=SandboxNetwork)
     workspace: WorkspaceBinding | None = None
     access_token: str | None = field(default=None, repr=False)
+    instance_auth_enabled: bool = True
 
     def __post_init__(self) -> None:
         """Validate the environment name, resource ceilings and supplied initial times."""
@@ -160,6 +161,10 @@ class SandboxSpec:
         if type(self.network) is not SandboxNetwork:
             raise ValueError("network must be SandboxNetwork")
         self.network.validate()
+        if type(self.instance_auth_enabled) is not bool:
+            raise ValueError("instance_auth_enabled must be a boolean")
+        if not self.instance_auth_enabled and self.access_token is not None:
+            raise ValueError("disabled authentication requires an absent credential")
         if self.access_token is not None:
             _validate_access_token(self.access_token)
         if self.workspace is not None and (

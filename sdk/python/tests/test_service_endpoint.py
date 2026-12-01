@@ -23,16 +23,17 @@ def service_payload(**updates):
 
 
 @pytest.mark.parametrize("port", [1024, 3000, 65535])
-def test_service_lookup_returns_frozen_secret_safe_connection_without_app_request(port):
+@pytest.mark.parametrize("required,token", [(True, TOKEN), (False, None)])
+def test_service_lookup_returns_frozen_secret_safe_connection_without_app_request(port, required, token):
     """Discovery performs one admin GET and returns a separately typed credential."""
     url = f"{ENTRY}/services/{port}/"
-    recorder = Recorder(ok_response(service_payload(port=port, url=url)))
+    recorder = Recorder(ok_response(service_payload(port=port, url=url, auth_required=required, access_token=token)))
     with recorder.client(api_key=KEY) as client:
         connection = Sandbox(client, SBX).get_service_connection(port)
         assert isinstance(connection, agent_sandbox.ServiceConnection)
         assert not isinstance(connection, EndpointConnection)
         assert (connection.sandbox_id, connection.port, connection.url,
-                connection.auth_required, connection.access_token) == (SBX, port, url, True, TOKEN)
+                connection.auth_required, connection.access_token) == (SBX, port, url, required, token)
         assert TOKEN not in repr(connection)
         with pytest.raises(FrozenInstanceError):
             connection.access_token = OTHER_TOKEN
@@ -84,6 +85,7 @@ def test_malicious_or_ambiguous_response_url_is_rejected(url):
     {"port": 3001}, {"port": "3000"}, {"port": 3000.0}, {"port": True},
     {"port": 8080}, {"port": 1023}, {"port": 65536}, {"port": None},
     {"auth_required": False}, {"auth_required": 1}, {"auth_required": "true"},
+    {"auth_required": 0, "access_token": None},
     {"auth_required": None}, {"access_token": None}, {"access_token": True},
     {"access_token": "a" * 42}, {"access_token": "a" * 44},
     {"access_token": "a" * 42 + "+"}, {"access_token": "a" * 42 + "="},
@@ -99,9 +101,10 @@ def test_response_identity_and_credentials_are_strict(updates):
 
 
 @pytest.mark.parametrize("field", ["sandbox_id", "port", "url", "auth_required", "access_token"])
-def test_missing_service_response_fields_fail_closed(field):
+@pytest.mark.parametrize("required,token", [(True, TOKEN), (False, None)])
+def test_missing_service_response_fields_fail_closed(field, required, token):
     """Every public connection field is required before exposing a credential."""
-    payload = service_payload()
+    payload = service_payload(auth_required=required, access_token=token)
     del payload[field]
     recorder = Recorder(ok_response(payload))
     with recorder.client(api_key=KEY) as client, pytest.raises(ProtocolError):

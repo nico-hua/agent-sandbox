@@ -30,7 +30,7 @@ scheme 不区分大小写，`Bearer` 后恰好一个普通空格；重复 header
 {"code":401,"message":"authentication required","data":null}
 ```
 
-认证失败不读取请求体、不调用 Service、Store、Runtime 或 Docker。示例 curl 假设当前终端已安全配置与服务相同的 `AGENT_SANDBOX_API_KEY`，不能另行生成不同值。key 只用于控制面，**不得发送到 Agent endpoint、注入用户命令环境或写入日志**。新动态执行入口要求独立实例 Token，见[入口交付](#6-查询本机入口)；单管理员 key 的持有者均可取得实例凭据，不提供租户或资源级授权。
+认证失败不读取请求体、不调用 Service、Store、Runtime 或 Docker。示例 curl 假设当前终端已安全配置与服务相同的 `AGENT_SANDBOX_API_KEY`，不能另行生成不同值。key 只用于控制面，**不得发送到 Agent endpoint、注入用户命令环境或写入日志**。新动态执行入口默认要求独立实例 Token，见[入口交付](#6-查询本机入口)；单管理员 key 的持有者均可取得实例凭据，不提供租户或资源级授权。
 
 所有 JSON 响应的顶层固定为 `code`、`message`、`data`。`code` 是与 HTTP 状态相同的整数。成功统一返回 HTTP 200 和 `message: "ok"`，业务字段在 `data` 内，无返回值时 `data` 为 `null`。失败通常为 `data: null`，如工作区不存在：
 
@@ -52,14 +52,14 @@ scheme 不区分大小写，`Bearer` 后恰好一个普通空格；重复 header
 
 按状态处理错误。只有实例就绪接口的约定暂态错误附带失败响应的 `data.reason`，其他错误可带 `data.sandbox_id` 或 `data.workspace_id` 供诊断。旧客户端若期待 HTTP 201、202、204、422、顶层业务字段或 `error.code`，需要按新协议更新。部署、现有镜像及实例的切换步骤见 [运行手册](RUNBOOK.md#切换-http-响应协议)。
 
-| HTTP | 语义 |
-| --- | --- |
-| 400 | 请求格式、参数或字段校验失败 |
-| 401 / 403 | 凭据缺少或无效，或访问权限不足 |
-| 404 / 405 | 路由或资源不存在，或方法不支持 |
-| 409 | 占用、生命周期状态或归属冲突 |
-| 413 / 429 | 超过体积上限，或容量已满 |
-| 500 | 内部失败、清理失败或提交结果不明 |
+| HTTP      | 语义                             |
+| --------- | -------------------------------- |
+| 400       | 请求格式、参数或字段校验失败     |
+| 401 / 403 | 凭据缺少或无效，或访问权限不足   |
+| 404 / 405 | 路由或资源不存在，或方法不支持   |
+| 409       | 占用、生命周期状态或归属冲突     |
+| 413 / 429 | 超过体积上限，或容量已满         |
+| 500       | 内部失败、清理失败或提交结果不明 |
 | 503 / 504 | 依赖暂不可用、未就绪，或操作超时 |
 
 ### JSON 请求体错误
@@ -146,14 +146,14 @@ Docker 暂时不可用不会阻止 Control 进程启动，`GET /healthz` 仍可�
 
 空请求体、`{}` 和 `{"resources":{}}` 均使用默认值；允许按需提供以下字段，省略的字段独立补齐：
 
-| 字段                     | 默认值    | 允许范围与语义                                              |
-| ------------------------ | --------- | ----------------------------------------------------------- |
-| `environment`          | `basic` | 严格 ASCII 环境名；默认注册 `basic`、`python`、`node`，可选服务端额外注册名 |
-| `ttl_seconds`          | 1800      | 整数 1～86400；从创建开始时刻计算初始期限                   |
-| `resources.cpu_millis` | 1000      | 整数 100～2000；1000 表示 1 CPU 的使用上限                  |
-| `resources.memory_mib` | 256       | 整数 128～2048；单位为 MiB，且不提供额外 swap               |
-| `network.allow_domains` | `[]` | 最多 32 条 ASCII 域名输入；非空时启用专属出口代理 |
-| `workspace_id` | 省略 | `wsp_` 加 32 位小写十六进制，引用空闲且镜像 ID 匹配的显式工作区 |
+| 字段                      | 默认值    | 允许范围与语义                                                                    |
+| ------------------------- | --------- | --------------------------------------------------------------------------------- |
+| `environment`           | `basic` | 严格 ASCII 环境名；默认注册 `basic`、`python`、`node`，可选服务端额外注册名 |
+| `ttl_seconds`           | 1800      | 整数 1～86400；从创建开始时刻计算初始期限                                         |
+| `resources.cpu_millis`  | 1000      | 整数 100～2000；1000 表示 1 CPU 的使用上限                                        |
+| `resources.memory_mib`  | 256       | 整数 128～2048；单位为 MiB，且不提供额外 swap                                     |
+| `network.allow_domains` | `[]`    | 最多 32 条 ASCII 域名输入；非空时启用专属出口代理                                 |
+| `workspace_id`          | 省略      | `wsp_` 加 32 位小写十六进制，引用空闲且镜像 ID 匹配的显式工作区                 |
 
 数值字段必须为真正的整数，拒绝 0、负数、`null`、布尔值、浮点数、字符串和越界值，不做类型转换。`environment` 必须匹配 `[a-z][a-z0-9-]{0,31}`，不接受空字符串、空白、`null`、大小写变化、Unicode 或非字符串，也不自动转换。语法合法但当前未注册的名称同样返回 400，固定文案为 `invalid sandbox creation options`；拒绝发生在创建额度、ID 分配和 pending 写入之前。顶层只允许 `environment`、`ttl_seconds`、`resources`、`network`、`workspace_id`；`resources` 必须为对象，且只允许 `cpu_millis`、`memory_mib`。未知字段、重复字段、非法 JSON、仅含空白的请求及 NaN/Infinity 均返回 400。上述拒绝不写入生命周期数据或调用 Runtime。
 
@@ -238,20 +238,20 @@ SQLite 与 Docker 没有跨系统原子事务。Runtime 明确完成失败回滚
 
 ### 创建错误
 
-| HTTP 状态码 | `message` | 含义 |
-| ----------- | ----------------------------------- | ------------------------------------------------------------- |
-| 400 | `invalid sandbox creation options` | JSON 语法或对象内容无效 |
-| 413 | `creation request body must not exceed 4096 bytes` | 实际请求体超过 4096 字节 |
-| 429 | `sandbox creation capacity exceeded` | 正在处理的创建数量满额，立即拒绝且未分配 sandbox ID |
-| 409 | `sandbox resource conflict` | 生成的资源与已有资源冲突 |
-| 503 | `sandbox image is unavailable` | 所选预制主镜像、入口镜像或已启用的出口镜像不存在 |
-| 503 | `sandbox lifecycle metadata is unavailable` | 生命周期预写或激活失败，含 sandbox ID；预写失败不调用 Runtime |
-| 409 | `sandbox lifecycle metadata conflict` | 预写或激活身份、版本冲突，含 sandbox ID |
-| 500 | `internal server error` | 请求体成功解析为非对象 JSON |
-| 500 | `sandbox creation failed` | 创建失败，但本次已记录资源已完成回滚 |
-| 500 | `sandbox creation failed and cleanup was incomplete` | 创建失败且本次资源未能全部回滚 |
-| 500 | `sandbox creation outcome is uncertain` | Runtime 创建结果不明确，保留记录，含 sandbox ID |
-| 500 | `sandbox lifecycle metadata cleanup failed` | 创建回滚或写入取消后的元数据补偿失败，含 sandbox ID |
+| HTTP 状态码 | `message`                                            | 含义                                                          |
+| ----------- | ------------------------------------------------------ | ------------------------------------------------------------- |
+| 400         | `invalid sandbox creation options`                   | JSON 语法或对象内容无效                                       |
+| 413         | `creation request body must not exceed 4096 bytes`   | 实际请求体超过 4096 字节                                      |
+| 429         | `sandbox creation capacity exceeded`                 | 正在处理的创建数量满额，立即拒绝且未分配 sandbox ID           |
+| 409         | `sandbox resource conflict`                          | 生成的资源与已有资源冲突                                      |
+| 503         | `sandbox image is unavailable`                       | 所选预制主镜像、入口镜像或已启用的出口镜像不存在              |
+| 503         | `sandbox lifecycle metadata is unavailable`          | 生命周期预写或激活失败，含 sandbox ID；预写失败不调用 Runtime |
+| 409         | `sandbox lifecycle metadata conflict`                | 预写或激活身份、版本冲突，含 sandbox ID                       |
+| 500         | `internal server error`                              | 请求体成功解析为非对象 JSON                                   |
+| 500         | `sandbox creation failed`                            | 创建失败，但本次已记录资源已完成回滚                          |
+| 500         | `sandbox creation failed and cleanup was incomplete` | 创建失败且本次资源未能全部回滚                                |
+| 500         | `sandbox creation outcome is uncertain`              | Runtime 创建结果不明确，保留记录，含 sandbox ID               |
+| 500         | `sandbox lifecycle metadata cleanup failed`          | 创建回滚或写入取消后的元数据补偿失败，含 sandbox ID           |
 
 普通创建错误示例：
 
@@ -308,12 +308,12 @@ SQLite 与 Docker 没有跨系统原子事务。Runtime 明确完成失败回滚
 
 `managed_count` 与本页在同一 SQLite 读事务获取，口径与实例总量限制一致；`max_instances` 是当前服务端上限，调低配置后允许 `managed_count > max_instances`。多次翻页不共享快照，并发创建或删除可能改变后续页面；列表不自动清理或释放额度。Docker 不可用时，只要数据库可读仍可列出。
 
-| HTTP 状态码 | `message` | 含义 |
-| --- | --- | --- |
-| 400 | `invalid sandbox list parameters` | 非法列表参数 |
-| 401 | `authentication required` | 未通过管理员认证 |
-| 503 | `sandbox list is unavailable` | 存储不可读，固定文案 `sandbox list is unavailable` |
-| 504 | `sandbox list query timed out` | 超过 `sandbox_query_timeout`，固定文案 `sandbox list query timed out` |
+| HTTP 状态码 | `message`                         | 含义                                                                      |
+| ----------- | ----------------------------------- | ------------------------------------------------------------------------- |
+| 400         | `invalid sandbox list parameters` | 非法列表参数                                                              |
+| 401         | `authentication required`         | 未通过管理员认证                                                          |
+| 503         | `sandbox list is unavailable`     | 存储不可读，固定文案 `sandbox list is unavailable`                      |
+| 504         | `sandbox list query timed out`    | 超过 `sandbox_query_timeout`，固定文案 `sandbox list query timed out` |
 
 存储失败和超时不返回空成功列表，不披露路径、SQL 或底层异常。
 
@@ -388,7 +388,7 @@ curl -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" -i "http://127.0.0.1:1808
 | 容器运行中，health check 正在启动 | `starting` | `health_check_starting`       | `container is running and its health check is starting`     |
 | health check 为`healthy`        | `ready`    | `health_check_passed`         | `Agent health check passed`                                 |
 | health check 为`unhealthy`      | `failed`   | `health_check_failed`         | `Agent health check is failing`                             |
-| 容器已暂停                        | `paused`  | `container_paused`            | `container is paused`                                       |
+| 容器已暂停                        | `paused`   | `container_paused`            | `container is paused`                                       |
 | 容器以退出码 0 结束               | `stopped`  | `container_exited`            | `container exited successfully`                             |
 | 容器以非零退出码结束              | `failed`   | `container_exited_with_error` | `container exited with a non-zero status`                   |
 | 容器因超过内存限制被终止          | `failed`   | `container_oom_killed`        | `container was terminated after exceeding its memory limit` |
@@ -400,15 +400,15 @@ curl -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" -i "http://127.0.0.1:1808
 
 ### 查询错误
 
-| HTTP 状态码 | `message` | 含义 |
-| ----------- | -------------------------------- | ----------------------------------------------------------------------------------------- |
-| 400 | `invalid sandbox ID` | ID 格式无效 |
-| 404 | `sandbox not found` | 无此受管容器，含同名的非受管容器 |
-| 503 | `Docker runtime is unavailable` | Docker daemon 不可用 |
-| 503 | `sandbox lifecycle metadata is unavailable` | 生命周期存储不可用，含 sandbox ID，不回退到标签时间 |
-| 409 | `sandbox lifecycle metadata conflict` | 记录与实际实例的 ID、事务 ID 或创建时间不匹配，含 sandbox ID |
-| 504 | `sandbox state query timed out` | 查询未在有限时间内完成 |
-| 500 | `sandbox state could not be determined` | Docker 返回重复、未知或无法可靠解析的受管状态，或时间标签单项缺失、格式错误、时间顺序错误 |
+| HTTP 状态码 | `message`                                   | 含义                                                                                      |
+| ----------- | --------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| 400         | `invalid sandbox ID`                        | ID 格式无效                                                                               |
+| 404         | `sandbox not found`                         | 无此受管容器，含同名的非受管容器                                                          |
+| 503         | `Docker runtime is unavailable`             | Docker daemon 不可用                                                                      |
+| 503         | `sandbox lifecycle metadata is unavailable` | 生命周期存储不可用，含 sandbox ID，不回退到标签时间                                       |
+| 409         | `sandbox lifecycle metadata conflict`       | 记录与实际实例的 ID、事务 ID 或创建时间不匹配，含 sandbox ID                              |
+| 504         | `sandbox state query timed out`             | 查询未在有限时间内完成                                                                    |
+| 500         | `sandbox state could not be determined`     | Docker 返回重复、未知或无法可靠解析的受管状态，或时间标签单项缺失、格式错误、时间顺序错误 |
 
 未知 sandbox 的响应不会说明同名非本项目容器是否存在：
 
@@ -445,24 +445,24 @@ curl -i -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" \
 }
 ```
 
-| `classification` | `reason` | 此次观测 |
-| --- | --- | --- |
-| `all_present` | `resources_present` | 预期资源齐全且归属匹配 |
-| `partial` | `resources_partial` | 找到部分匹配资源 |
-| `not_found` | `resources_not_found` | 生命周期记录仍在，未找到匹配的受管资源 |
-| `conflict` | `resource_ownership_conflict`、`workspace_binding_conflict`、`endpoint_auth_configuration_conflict` 或 `network_configuration_conflict` | 归属、工作区绑定、入口配置或网络配置冲突 |
-| `changed` | `pending_record_changed` | 核验期间记录内容发生变化或消失，两个资源列表为空 |
+| `classification` | `reason`                                                                                                                                      | 此次观测                                         |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
+| `all_present`    | `resources_present`                                                                                                                           | 预期资源齐全且归属匹配                           |
+| `partial`        | `resources_partial`                                                                                                                           | 找到部分匹配资源                                 |
+| `not_found`      | `resources_not_found`                                                                                                                         | 生命周期记录仍在，未找到匹配的受管资源           |
+| `conflict`       | `resource_ownership_conflict`、`workspace_binding_conflict`、`endpoint_auth_configuration_conflict` 或 `network_configuration_conflict` | 归属、工作区绑定、入口配置或网络配置冲突         |
+| `changed`        | `pending_record_changed`                                                                                                                      | 核验期间记录内容发生变化或消失，两个资源列表为空 |
 
 列表只包含资源类型，例如 `container`、`proxy`、`network`、`ingress`、`workspace` 和启用受控出口时的 `egress`。归属冲突可能阻止完成清点，此时两个列表均可为空。创建确认和 Agent 就绪继续由现有恢复流程判定。`not_found` 仅描述本次核验结果，记录年龄无法证明创建已经结束。
 
-| HTTP 状态码 | `message` | 含义 |
-| --- | --- | --- |
-| 400 | `invalid sandbox ID` | 路径 ID 格式无效 |
-| 401 | `authentication required` | 已启用认证且凭据缺失或无效 |
-| 404 | `sandbox not found` | 初次查询没有生命周期记录 |
-| 409 | `sandbox is not pending` | 初次读取时记录为 `active` 或 `deleting` |
-| 503 | `sandbox lifecycle metadata is unavailable` 或 `sandbox pending inspection is unavailable` | 存储读取失败或无法可靠核验 Docker 资源 |
-| 504 | `sandbox pending inspection timed out` | 达到 `sandbox_query_timeout` |
+| HTTP 状态码 | `message`                                                                                    | 含义                                        |
+| ----------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| 400         | `invalid sandbox ID`                                                                         | 路径 ID 格式无效                            |
+| 401         | `authentication required`                                                                    | 已启用认证且凭据缺失或无效                  |
+| 404         | `sandbox not found`                                                                          | 初次查询没有生命周期记录                    |
+| 409         | `sandbox is not pending`                                                                     | 初次读取时记录为 `active` 或 `deleting` |
+| 503         | `sandbox lifecycle metadata is unavailable` 或 `sandbox pending inspection is unavailable` | 存储读取失败或无法可靠核验 Docker 资源      |
+| 504         | `sandbox pending inspection timed out`                                                       | 达到 `sandbox_query_timeout`              |
 
 超时或取消后，控制面等待已经启动的读取和检查收尾，因此实际返回可能超过查询期限。启动恢复、周期回收和显式删除各自使用原入口。
 
@@ -482,32 +482,34 @@ HTTP 200：
 {"code":200,"message":"ok","data":{"sandbox_id":"sbx_0123456789abcdef0123456789abcdef","url":"http://127.0.0.1:49153","auth_required":true,"access_token":"<该实例的43字符随机Token>"}}
 ```
 
+在 `control_plane/.env` 设置 `AGENT_SANDBOX_INSTANCE_AUTH_ENABLED=false` 并重启控制面后，新建实例返回相同结构，其中 `auth_required` 为 `false`，`access_token` 为 JSON `null`。调用方省略实例认证头。已有实例继续返回其创建时的认证模式。显式匿名入口允许能连接该 loopback 端口的进程访问命令、文件与服务。
+
 地址从代理实际 `NetworkSettings.Ports["8080/tcp"]` 读取，不根据 `HostConfig.PortBindings` 推断已发布；仅接受唯一 `127.0.0.1`、1–65535 端口。查询核验 sandbox/proxy 完整归属、相同事务 ID、专属网络标签与实际连接、sandbox DNS 别名和 proxy running/healthy。`ready` 继续表示内部 Agent 健康，入口可用性由本接口单独判断。
 
-| HTTP 状态码 | `message` | 含义 |
-| ----------- | -------------------------------- | ------------------------------------ |
-| 400 | `invalid sandbox ID` | ID 格式无效 |
-| 404 | `sandbox not found` | 无此受管实例 |
-| 409 | `legacy endpoint is unauthenticated; recreate sandbox` | `legacy endpoint is unauthenticated; recreate sandbox` |
-| 409 | `sandbox lifecycle metadata conflict` | 生命周期或凭据身份不匹配 |
-| 503 | `execution credentials are unavailable` | `execution credentials are unavailable` |
-| 503 | `sandbox lifecycle metadata is unavailable` | 生命周期存储不可用 |
-| 503 | `sandbox endpoint is unavailable` | `sandbox endpoint is unavailable` |
-| 504 | `sandbox endpoint query timed out` | `sandbox endpoint query timed out` |
+| HTTP 状态码 | `message`                                              | 含义                                                     |
+| ----------- | -------------------------------------------------------- | -------------------------------------------------------- |
+| 400         | `invalid sandbox ID`                                   | ID 格式无效                                              |
+| 404         | `sandbox not found`                                    | 无此受管实例                                             |
+| 409         | `legacy endpoint is unauthenticated; recreate sandbox` | `legacy endpoint is unauthenticated; recreate sandbox` |
+| 409         | `sandbox lifecycle metadata conflict`                  | 生命周期或凭据身份不匹配                                 |
+| 503         | `execution credentials are unavailable`                | `execution credentials are unavailable`                |
+| 503         | `sandbox lifecycle metadata is unavailable`            | 生命周期存储不可用                                       |
+| 503         | `sandbox endpoint is unavailable`                      | `sandbox endpoint is unavailable`                      |
+| 504         | `sandbox endpoint query timed out`                     | `sandbox endpoint query timed out`                     |
 
 入口缺失、代理未就绪、归属或事务不匹配、网络错误、端口未实际发布、多个候选 proxy 或 Docker 不可用均返回稳定 503；HTTP 整体或 Docker transport 超时返回稳定 504。没有 proxy 的旧实例返回 503，不会修改既有实例。错误不暴露 Docker 细节。
 
-本接口响应带 `Cache-Control: no-store`。Token 不在 URL 或普通实例查询中返回；不能记录、输出或向其他实例发送。缺少凭据、未知认证版本或代理配置不一致时拒绝交付，不补发、不降级。
+本接口响应带 `Cache-Control: no-store`。Token 不在 URL 或普通实例查询中返回；不能记录、输出或向其他实例发送。受保护实例缺少凭据、认证版本未知或代理配置不一致时拒绝交付，不补发、不降级。
 
-调用实例入口时使用 `Authorization: Bearer <access_token>`，不能使用管理员 key。所有命令、文件、SSE、后台任务及输出路径均由入口校验；只有精确 `GET /healthz` 匿名，路径、方法或 query 变体不放行。无效实例凭据固定 401，文案为 `valid sandbox credential required`，附 `WWW-Authenticate: Bearer`；协议层拒绝的畸形或重复认证头可返回 400，不转发 Agent。认证通过后代理移除专用认证头，Agent 不接收 Token。
+调用受保护的实例入口时使用 `Authorization: Bearer <access_token>`，不能使用管理员 key。所有命令、文件、SSE、后台任务及输出路径均由入口校验；只有精确 `GET /healthz` 匿名，路径、方法或 query 变体不放行。无效实例凭据固定 401，文案为 `valid sandbox credential required`，附 `WWW-Authenticate: Bearer`；协议层拒绝的畸形或重复认证头可返回 400，不转发 Agent。认证通过后代理移除专用认证头，Agent 不接收 Token。
 
-旧客户端需升级 SDK，或读取 endpoint 的认证字段并为每次数据面请求附加对应 Token，不能继续匿名访问或复用管理员 key。旧无认证入口返回 409 并要求删除后重建；升级不改造旧代理，已知旧地址仍可能有效。固定 Compose 栈不在本轮保护范围。Token 随入口生命周期有效，不逐请求检查 TTL 或暂停；到期到回收可能有延迟，也不保护容器内部直接访问 Agent。此 URL 仍仅供可信本机使用，控制面不转发数据面调用。
+客户端根据本次 endpoint 的 `auth_required` 选择认证方式。旧 SDK 只接受受保护入口，访问显式匿名实例时需要升级。旧无认证入口返回 409 并要求删除后重建；升级不改造旧代理，已知旧地址仍可能有效。Token 随入口生命周期有效，不逐请求检查 TTL 或暂停；到期到回收可能有延迟，也不保护容器内部直接访问 Agent。此 URL 仍仅供可信本机使用，控制面不转发数据面调用。
 
 ### 查询受控 HTTP 服务入口
 
 #### `GET /v1/sandboxes/{sandbox_id}/services/{port}/endpoint`
 
-要求管理员认证；成功及错误响应均设置 `Cache-Control: no-store`。`port` 是规范十进制整数 1024～65535，排除 Agent 保留的 8080，不接受符号、前导零、空白或小数。非法端口返回 400，固定文案 `invalid service port`，不读取 Store 或调用 Runtime。实例 ID 沿用原入口校验规则。
+遵循控制面管理员认证设置；成功及错误响应均设置 `Cache-Control: no-store`。`port` 是规范十进制整数 1024～65535，排除 Agent 保留的 8080，不接受符号、前导零、空白或小数。非法端口返回 400，固定文案 `invalid service port`，不读取 Store 或调用 Runtime。实例 ID 沿用原入口校验规则。
 
 请求示例（占位符由调用方替换，避免将响应中的凭据写入日志）：
 
@@ -525,25 +527,25 @@ Authorization: Bearer <管理员API key>
 
 API → Service 复用原入口的资源归属、网络、实际 loopback 端口、生命周期身份及凭据核验，再核对服务能力版本。URL 固定使用本实例入口和 `/services/<port>/`，包含末尾斜杠，不接受任意上游地址。查询只交付连接信息，不向应用端口发起 HTTP、不启动服务、不检查监听或应用健康，也不添加持久化记录。
 
-| HTTP 状态码 | `message` | 含义 |
-| --- | --- | --- |
-| 400 | `invalid service port` | 端口不在许可范围或格式无效 |
-| 400 | `invalid sandbox ID` | ID 格式无效 |
-| 404 | `sandbox not found` | 已校验的 ID 无对应实例 |
-| 409 | `proxy does not support service forwarding; recreate sandbox` | `proxy does not support service forwarding; recreate sandbox` |
-| 409 | `sandbox lifecycle metadata conflict` | 生命周期或凭据身份不匹配 |
-| 503 | `execution credentials are unavailable` | 凭据不可用或无法验证 |
-| 503 | `sandbox lifecycle metadata is unavailable` | 生命周期存储不可用 |
-| 503 | `sandbox endpoint is unavailable` | 入口、拓扑、能力标签不一致或 Docker 不可用 |
-| 504 | `sandbox service endpoint query timed out` | `sandbox service endpoint query timed out` |
+| HTTP 状态码 | `message`                                                     | 含义                                                            |
+| ----------- | --------------------------------------------------------------- | --------------------------------------------------------------- |
+| 400         | `invalid service port`                                        | 端口不在许可范围或格式无效                                      |
+| 400         | `invalid sandbox ID`                                          | ID 格式无效                                                     |
+| 404         | `sandbox not found`                                           | 已校验的 ID 无对应实例                                          |
+| 409         | `proxy does not support service forwarding; recreate sandbox` | `proxy does not support service forwarding; recreate sandbox` |
+| 409         | `sandbox lifecycle metadata conflict`                         | 生命周期或凭据身份不匹配                                        |
+| 503         | `execution credentials are unavailable`                       | 凭据不可用或无法验证                                            |
+| 503         | `sandbox lifecycle metadata is unavailable`                   | 生命周期存储不可用                                              |
+| 503         | `sandbox endpoint is unavailable`                             | 入口、拓扑、能力标签不一致或 Docker 不可用                      |
+| 504         | `sandbox service endpoint query timed out`                    | `sandbox service endpoint query timed out`                    |
 
 默认整体只读期限仍为 `sandbox_query_timeout=1.0` 秒，涵盖 Runtime 与 Store；传输超时也表达为服务入口查询超时。认证旧代理缺少服务能力时保留原命令、文件入口，新接口返回 409；无认证旧代理同样不交付服务入口。能力标记未知、部分缺失或实际镜像不符时按不可用拒绝，不自动改造、降级或重建实例。
 
-应用需在实例内监听 `0.0.0.0:<port>`。调用方只向返回 URL 附加实例 `Authorization: Bearer <access_token>`，禁止发送管理员 key。`/services/<port>/healthz` 也需要实例认证；只有代理根路径的精确 `GET /healthz` 匿名。token 仍是原实例执行凭据，可访问该实例的 Agent 命令和文件，不是按服务端口划分的权限，不应发给不可信应用用户。
+应用需在实例内监听 `0.0.0.0:<port>`。服务连接沿用该实例的 `auth_required` 和 `access_token`。匿名实例省略认证头。受保护实例的调用方只向返回 URL 附加实例 `Authorization: Bearer <access_token>`，禁止发送管理员 key。受保护实例的 `/services/<port>/healthz` 也需要实例认证；只有代理根路径的精确 `GET /healthz` 匿名。token 仍是原实例执行凭据，可访问该实例的 Agent 命令和文件，不是按服务端口划分的权限，不应发给不可信应用用户。
 
 代理将规范原始 URI 的服务前缀移除后发往固定 `sandbox:<port>`，保留后续路径和 query；拒绝端口变体、路径点段、编码分隔符、反斜杠、绝对形式请求和 Upgrade。仅支持普通 HTTP 的 GET、HEAD、POST、PUT、PATCH、DELETE、OPTIONS；认证与平台转发头不会交给应用，X-Accel 控制响应被忽略和隐藏。每实例服务请求最多并发 8 个、请求体 10 MiB、请求头缓冲上限 32 KiB（单个头部字段受 8 KiB 缓冲限制），建连 2 秒、上游读写空闲 30 秒、下行写入空闲 40 秒；这些是传输限制，不是请求总 deadline。无重试，不自动改写重定向、HTML 或 Cookie；网页须自行兼容路径前缀。
 
-本能力不提供 WebSocket、原始 TCP 或长期服务托管。新版 Agent 后台命令可显式设置最长 24 小时的期限，缺省为 5 分钟；同步与 SSE 默认及上限均为 30 秒。后台取消后需等待原有收尾，暂停不重置任务期限，实例续期不延长任务期限；应用仍受 TTL 和删除约束，TTL 到期或暂停不会瞬时撤销 Token。旧镜像不会自动获得长期限能力。使用方法见 [Python SDK 服务示例](../sdk/python.md#访问实例内的-http-服务)，代理故障定位见 [Docker 实现](RUNBOOK.md#受控-http-服务入口)。固定 Compose、SQLite schema 与已有实例均不修改。
+本能力不提供 WebSocket、原始 TCP 或长期服务托管。新版 Agent 后台命令可显式设置最长 24 小时的期限，缺省为 5 分钟；同步与 SSE 默认及上限均为 30 秒。后台取消后需等待原有收尾，暂停不重置任务期限，实例续期不延长任务期限；应用仍受 TTL 和删除约束，TTL 到期或暂停不会瞬时撤销 Token。旧镜像不会自动获得长期限能力。使用方法见 [Python SDK 服务示例](../sdk/python.md#访问实例内的-http-服务)，代理故障定位见 [Docker 实现](RUNBOOK.md#受控-http-服务入口)。
 
 ## 7. 续期 sandbox
 
@@ -587,18 +589,18 @@ Service 先通过 Runtime 只读核验实际实例，再核对数据库记录的
 
 ### 续期错误
 
-| HTTP 状态码 | `message` | 含义 |
-| ----------- | -------------------------------- | --------------------------------------------------------- |
-| 400 | `request body must contain only ttl_seconds as an integer from 1 to 86400` | 请求体缺失、JSON 语法错误、对象字段或 TTL 值无效 |
-| 400 | `invalid sandbox ID` | ID 格式无效 |
-| 413 | `renewal request body must not exceed 4096 bytes` | 请求体超出字节上限 |
-| 404 | `sandbox not found` | 已校验的 ID 无对应受管实例，即使数据库仍有记录 |
-| 409 | `sandbox renewal conflict` | 无记录、状态不允许、已到期或更新版本冲突，含 sandbox ID |
-| 409 | `sandbox lifecycle metadata conflict` | 记录与实际实例的身份或创建时间不匹配，含 sandbox ID |
-| 503 | `sandbox lifecycle metadata is unavailable` | 生命周期存储不可用，含 sandbox ID |
-| 503 | `Docker runtime is unavailable` | Docker daemon 不可用 |
-| 500 | `internal server error` | 请求体成功解析为非对象 JSON |
-| 500 | `sandbox state could not be determined` | Runtime 只读身份核验失败，例如时间标签异常 |
+| HTTP 状态码 | `message`                                                                  | 含义                                                    |
+| ----------- | ---------------------------------------------------------------------------- | ------------------------------------------------------- |
+| 400         | `request body must contain only ttl_seconds as an integer from 1 to 86400` | 请求体缺失、JSON 语法错误、对象字段或 TTL 值无效        |
+| 400         | `invalid sandbox ID`                                                       | ID 格式无效                                             |
+| 413         | `renewal request body must not exceed 4096 bytes`                          | 请求体超出字节上限                                      |
+| 404         | `sandbox not found`                                                        | 已校验的 ID 无对应受管实例，即使数据库仍有记录          |
+| 409         | `sandbox renewal conflict`                                                 | 无记录、状态不允许、已到期或更新版本冲突，含 sandbox ID |
+| 409         | `sandbox lifecycle metadata conflict`                                      | 记录与实际实例的身份或创建时间不匹配，含 sandbox ID     |
+| 503         | `sandbox lifecycle metadata is unavailable`                                | 生命周期存储不可用，含 sandbox ID                       |
+| 503         | `Docker runtime is unavailable`                                            | Docker daemon 不可用                                    |
+| 500         | `internal server error`                                                    | 请求体成功解析为非对象 JSON                             |
+| 500         | `sandbox state could not be determined`                                    | Runtime 只读身份核验失败，例如时间标签异常              |
 
 错误沿用统一响应结构。生命周期诊断 ID 位于 `data.sandbox_id`。
 
@@ -610,8 +612,8 @@ Service 先通过 Runtime 只读核验实际实例，再核对数据库记录的
 
 Service 先读取生命周期记录，有记录时将 `pending` 或 `active` 原子认领为 `deleting` 并递增版本，已处于 `deleting` 的记录允许重试。随后向 Runtime 传入认领记录的预期事务 ID，Runtime 必须在破坏性操作前核对所有存留角色，包括默认保留的 workspace；不能用 `Runtime.get()` 成功代替删除归属核验。没有记录的旧实例继续按现有规则删除。
 
-| 查询参数             | 类型    | 默认值    | 语义                                                         |
-| -------------------- | ------- | --------- | ------------------------------------------------------------ |
+| 查询参数             | 类型    | 默认值    | 语义                                                                    |
+| -------------------- | ------- | --------- | ----------------------------------------------------------------------- |
 | `delete_workspace` | boolean | `false` | `true` 时最后删除实例私有卷；引用显式工作区时返回 409，不开始实例删除 |
 
 默认删除 proxy、sandbox、ingress 网络和 internal 网络，保留 workspace 和文件：
@@ -632,22 +634,22 @@ curl -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" -i -X DELETE "http://127.
 
 Runtime 确认删除目标完成后，Service 按认领记录的事务 ID 和版本删除元数据。默认保留 workspace 时同样移除已结束实例的生命周期记录，残卷继续按 Docker 完整归属标签和显式删卷请求管理。Docker 删除失败时保留 `deleting`；Docker 已完成但元数据清理失败时返回 500，并在 `data.sandbox_id` 中交付诊断 ID，允许对同一 ID 重试。版本冲突不能盲目刷新版本后删除，已进入删除流程的记录不能修改过期时间。
 
-删除前核验所有候选的完整归属标签、有效且跨角色一致的事务 ID，以及角色唯一性；归属有歧义时先拒绝，不任选一个候选。操作只使用清单中的精确容器/网络 ID 或经核验的卷 Name，每次 stop/remove 前重新读取归属。固定 Compose 实例、共享资源及标签不匹配的资源不属于目标。
+删除前核验所有候选的完整归属标签、有效且跨角色一致的事务 ID，以及角色唯一性；归属有歧义时先拒绝，不任选一个候选。操作只使用清单中的精确容器/网络 ID 或经核验的卷 Name，每次 stop/remove 前重新读取归属。共享资源及标签不匹配的资源不属于目标。
 
 容器使用有限停止等待，必要时重新核验后强制终止本实例容器。网络被其他容器连接或卷仍被使用时会报告失败，不强制断开其他容器或强制删除卷。已经消失的资源视为完成；部分失败不会重建已删除项，可对同一 ID 重试继续回收。
 
 ### 删除错误
 
-| HTTP 状态码 | `message` | 含义 |
-| --- | --- | --- |
-| 400 | `invalid sandbox ID` | ID 格式无效 |
-| 409 | `sandbox resource ownership conflict` | 候选重复、事务冲突、归属或精确标识变化 |
-| 503 | `Docker runtime is unavailable` | Docker 后端无法完成资源发现 |
-| 503 | `sandbox lifecycle metadata is unavailable` | 读取或删除认领失败，尚未调用 Runtime，含 sandbox ID |
-| 409 | `sandbox lifecycle metadata conflict` | 生命周期记录身份冲突，含 sandbox ID |
-| 500 | `sandbox deletion was incomplete` | 回收未达到目标状态，含`sandbox_id` |
-| 500 | `sandbox lifecycle metadata cleanup failed` | Docker 已完成，但元数据清理失败或版本冲突，含 sandbox ID |
-| 400 | `invalid request` | `delete_workspace` 不是可接受的 boolean |
+| HTTP 状态码 | `message`                                   | 含义                                                     |
+| ----------- | --------------------------------------------- | -------------------------------------------------------- |
+| 400         | `invalid sandbox ID`                        | ID 格式无效                                              |
+| 409         | `sandbox resource ownership conflict`       | 候选重复、事务冲突、归属或精确标识变化                   |
+| 503         | `Docker runtime is unavailable`             | Docker 后端无法完成资源发现                              |
+| 503         | `sandbox lifecycle metadata is unavailable` | 读取或删除认领失败，尚未调用 Runtime，含 sandbox ID      |
+| 409         | `sandbox lifecycle metadata conflict`       | 生命周期记录身份冲突，含 sandbox ID                      |
+| 500         | `sandbox deletion was incomplete`           | 回收未达到目标状态，含`sandbox_id`                     |
+| 500         | `sandbox lifecycle metadata cleanup failed` | Docker 已完成，但元数据清理失败或版本冲突，含 sandbox ID |
+| 400         | `invalid request`                           | `delete_workspace` 不是可接受的 boolean                |
 
 部分清理失败的稳定响应示例：
 
@@ -685,23 +687,24 @@ Agent 返回 HTTP 200 且 JSON 为 `{"code":200,"message":"ok","data":{"status":
 
 目标只接受核验后的 `http://127.0.0.1:<1～65535>` 入口（可带根路径 `/`），不接受调用方 URL、任意主机、用户信息、其他路径、query 或 fragment。固定 GET `/healthz`，禁止重定向和环境代理，要求未压缩响应，按原始字节有界读取，最多 4 KiB；错误不包含原始响应或底层异常。
 
-| HTTP 状态码 | `data.reason` | 含义 |
+| HTTP 状态码 | `data.reason`                  | 含义                                                                           |
 | ----------- | -------------------------------- | ------------------------------------------------------------------------------ |
-| 404 | — | 已校验的 ID 无对应受管实例 |
-| 503 | `sandbox_not_ready` | 实例状态尚未达到 `ready` |
-| 503 | `sandbox_endpoint_unavailable` | 入口核验失败，或入口返回的实例 ID 不匹配 |
-| 503 | `sandbox_agent_unavailable` | 目标地址不允许、连接失败、探针超时、非 200、健康 JSON 无效、响应过大或压缩响应 |
-| 504 | `sandbox_readiness_timeout` | 整次检查未在 API deadline 内完成 |
-| 503 | `docker_unavailable` | 初始状态查询时 Docker 不可用 |
-| 500 | — | 初始运行状态无法可靠确认 |
-| 503 | — | 生命周期存储不可用，含 sandbox ID |
-| 409 | — | 元数据与实际实例身份不匹配，含 sandbox ID |
+| 404         | —                               | 已校验的 ID 无对应受管实例                                                     |
+| 503         | `sandbox_not_ready`            | 实例状态尚未达到 `ready`                                                     |
+| 503         | `sandbox_endpoint_unavailable` | 入口核验失败，或入口返回的实例 ID 不匹配                                       |
+| 503         | `sandbox_agent_unavailable`    | 目标地址不允许、连接失败、探针超时、非 200、健康 JSON 无效、响应过大或压缩响应 |
+| 504         | `sandbox_readiness_timeout`    | 整次检查未在 API deadline 内完成                                               |
+| 503         | `docker_unavailable`           | 初始状态查询时 Docker 不可用                                                   |
+| 500         | —                               | 初始运行状态无法可靠确认                                                       |
+| 503         | —                               | 生命周期存储不可用，含 sandbox ID                                              |
+| 409         | —                               | 元数据与实际实例身份不匹配，含 sandbox ID                                      |
 
 根 `/readyz` 仍只检查 Docker，状态查询中的 `ready` 仍只表示 Docker health 为 healthy；本接口额外确认本次实际入口链路。成功是当下观察，不保证下一条命令成功、剩余执行额度或更强的安全隔离，也不构成跨系统原子快照。没有等待就绪、周期探测或自动续期。
 
 ## 10. 暂停与恢复
 
 ### `POST /v1/sandboxes/{sandbox_id}/pause`
+
 ### `POST /v1/sandboxes/{sandbox_id}/resume`
 
 请求无需 JSON body。成功均返回 **HTTP 200，`data` 为 `null`**；只在 Docker 确认目标状态后返回，不等待恢复后的 Agent health 变为 healthy。
@@ -721,14 +724,14 @@ TTL 在暂停期间继续计算，未到期的暂停实例仍可续期；手动�
 
 冻结不释放内存，不是 checkpoint、容器重建或宿主重启恢复。既有 TCP、SSE、CONNECT 连接可能因客户端、代理或远端期限而断开；Agent 命令 timeout 与终态保留期不保证随暂停冻结，恢复后可能立即超时或清理。调用方应在恢复后重新检查 readyz，并按现有接口查询后台任务结果。
 
-| HTTP 状态码 | `message` | 含义 |
-| --- | --- | --- |
-| 404 | `sandbox not found` | 已校验的 ID 无对应受管主容器 |
-| 409 | `sandbox pause conflict` | 管理状态、期限、运行状态或资源归属不允许操作 |
-| 500 | `sandbox pause failed` | 操作或结果确认失败 |
-| 503 | `Docker runtime is unavailable` | Docker 或生命周期存储不可用 |
-| 409 | `sandbox lifecycle metadata conflict` | 记录与实际实例身份冲突 |
-| 500 | `sandbox state could not be determined` | 前置实际状态无法可靠读取 |
+| HTTP 状态码 | `message`                               | 含义                                         |
+| ----------- | ----------------------------------------- | -------------------------------------------- |
+| 404         | `sandbox not found`                     | 已校验的 ID 无对应受管主容器                 |
+| 409         | `sandbox pause conflict`                | 管理状态、期限、运行状态或资源归属不允许操作 |
+| 500         | `sandbox pause failed`                  | 操作或结果确认失败                           |
+| 503         | `Docker runtime is unavailable`         | Docker 或生命周期存储不可用                  |
+| 409         | `sandbox lifecycle metadata conflict`   | 记录与实际实例身份冲突                       |
+| 500         | `sandbox state could not be determined` | 前置实际状态无法可靠读取                     |
 
 暂停与恢复使用有限 Docker transport timeout，不套用只读查询的整体超时。请求取消或响应丢失不证明操作未执行；首次及重复取消均等待已开始的关键操作收尾并读取结果，再按状态查询或同一目标重试。多容器操作没有跨 Docker 原子事务；失败后可能保留部分状态，重试依据实际资源继续收敛，不重建容器或修改期限。
 
@@ -770,17 +773,17 @@ curl -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" -i -X DELETE "http://127.
 
 独占占用与 pending 生命周期记录在同一 SQLite 事务提交；创建失败或取消只有在实例清理及记录删除完成后才释放占用。删除实例、到期回收和创建补偿均保留显式工作区。显式绑定实例的 `DELETE ...?delete_workspace=true` 返回 409 `workspace must be deleted separately`，且不开始删除；先删除实例释放占用，再单独删除工作区。实例删除失败时占用保留，不能交给新实例；控制面重启仍从 SQLite 恢复占用。
 
-| HTTP 状态码 | `message` | 含义 |
-| --- | --- | --- |
-| 400 | `invalid workspace creation options` | JSON 语法、创建字段或环境名无效 |
-| 400 | `invalid workspace ID` | 路径中的工作区 ID 格式无效 |
-| 404 | `workspace not found` | 已校验的工作区 ID 无记录，或经准确卷名核验已丢失 |
-| 409 | `workspace conflict` | 占用、镜像、身份、版本或管理状态冲突 |
-| 409 | `workspace must be deleted separately` | 显式工作区必须单独删除 |
-| 503 | `workspace is unavailable` | 实际工作区无法可靠验证 |
-| 500 | `internal server error` | 创建请求体成功解析为非对象 JSON |
-| 500 | `workspace operation failed` | 创建、删除或最终确认失败 |
-| 504 | `workspace query timed out` | 只读查询超出整体期限 |
+| HTTP 状态码 | `message`                              | 含义                                             |
+| ----------- | ---------------------------------------- | ------------------------------------------------ |
+| 400         | `invalid workspace creation options`   | JSON 语法、创建字段或环境名无效                  |
+| 400         | `invalid workspace ID`                 | 路径中的工作区 ID 格式无效                       |
+| 404         | `workspace not found`                  | 已校验的工作区 ID 无记录，或经准确卷名核验已丢失 |
+| 409         | `workspace conflict`                   | 占用、镜像、身份、版本或管理状态冲突             |
+| 409         | `workspace must be deleted separately` | 显式工作区必须单独删除                           |
+| 503         | `workspace is unavailable`             | 实际工作区无法可靠验证                           |
+| 500         | `internal server error`                | 创建请求体成功解析为非对象 JSON                  |
+| 500         | `workspace operation failed`           | 创建、删除或最终确认失败                         |
+| 504         | `workspace query timed out`            | 只读查询超出整体期限                             |
 
 Docker、镜像与元数据错误沿用既有稳定映射。错误不包含底层异常文本；workspace 领域错误可附带 `workspace_id` 供诊断。写操作不套用只读整体超时，取消需等待关键操作收尾，响应丢失不能证明未提交。
 
@@ -790,7 +793,7 @@ Docker、镜像与元数据错误沿用既有稳定映射。错误不包含底�
 
 ## 13. 当前限制
 
-- 单管理员 key 与新动态实例 Token 分工不同；没有多租户授权、动态轮换或审计。旧入口和固定 Compose 栈未改造，容器内 Agent 未做权限分离，只能用于可信本机开发。
+- 单管理员 key 与新动态实例 Token 分工不同；没有多租户授权、动态轮换或审计。旧入口未改造，容器内 Agent 未做权限分离，只能用于可信本机开发。
 - 创建允许 basic/python/node 环境及受约束的 CPU、内存和初始 TTL，缺省 basic、1800 秒；支持显式续期及周期或内部单轮回收，没有自动续期客户端或公开回收接口。
 - 预制环境基于 Alpine，不承诺任意 glibc 二进制、第三方依赖或完整开发工具链可用；任意镜像、动态 Agent 注入及其他发行版仍属后续方向。
 - CPU/内存限制仅为单实例上限；创建并发与同库实例总量分别限制；二者均不提供整机资源预算、容量预留或运行中动态调额。

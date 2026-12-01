@@ -2,7 +2,7 @@
 set -eu
 
 if [ "${RUN_EGRESS_DOCKER_SMOKE:-}" != 1 ]; then
-  printf '%s\n' 'Explicit opt-in required: RUN_EGRESS_DOCKER_SMOKE=1 sh deploy/local/smoke-egress.sh [public_ipv4]' >&2
+  printf '%s\n' 'Explicit opt-in required: RUN_EGRESS_DOCKER_SMOKE=1 sh egress_proxy/tests/smoke-egress.sh [public_ipv4]' >&2
   exit 2
 fi
 for tool in python3 docker; do

@@ -53,47 +53,57 @@ def _utc_datetime(value: object) -> datetime:
         raise ProtocolError() from None
 
 
+def _validate_endpoint_auth(auth_required: object, access_token: object) -> None:
+    """Require either a protected endpoint with a token or explicit anonymous access."""
+    if auth_required is False and access_token is None:
+        return
+    if (auth_required is not True or not isinstance(access_token, str)
+            or re.fullmatch(r"[A-Za-z0-9_-]{43}", access_token) is None):
+        raise ProtocolError()
+
+
 @dataclass(frozen=True)
 class EndpointConnection:
-    """Validated local instance endpoint and its request-scoped secret credential."""
+    """Validated local instance endpoint and its optional request-scoped token."""
 
     sandbox_id: str
     url: str
     auth_required: bool
-    access_token: str = field(repr=False)
+    access_token: str | None = field(repr=False)
 
     def __post_init__(self) -> None:
-        """Reject anonymous or ambiguous routing even for direct construction."""
+        """Check the local routing identity and auth metadata even for direct construction."""
         _resource_id(self.sandbox_id, "sbx")
         match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/?", self.url) if isinstance(self.url, str) else None
-        if match is None or int(match[1]) > 65535 or self.auth_required is not True:
+        if match is None or int(match[1]) > 65535:
             raise ProtocolError()
-        if not isinstance(self.access_token, str) or re.fullmatch(r"[A-Za-z0-9_-]{43}", self.access_token) is None:
-            raise ProtocolError()
+        _validate_endpoint_auth(self.auth_required, self.access_token)
         object.__setattr__(self, "url", self.url.rstrip("/"))
 
     @classmethod
     def from_payload(cls, payload: object, *, expected_id: str | None = None) -> "EndpointConnection":
-        """Require explicit authenticated metadata and the requested sandbox identity."""
+        """Require explicit auth metadata and the requested sandbox identity."""
         data = _object(payload)
+        if "access_token" not in data:
+            raise ProtocolError()
         return cls(
             _resource_id(data.get("sandbox_id"), "sbx", expected_id),
-            data.get("url"), data.get("auth_required"), data.get("access_token"),
+            data.get("url"), data.get("auth_required"), data["access_token"],
         )
 
 
 @dataclass(frozen=True)
 class ServiceConnection:
-    """A validated HTTP application prefix with the instance's secret credential."""
+    """A validated HTTP application prefix with the instance's optional token."""
 
     sandbox_id: str
     port: int
     url: str
     auth_required: bool
-    access_token: str = field(repr=False)
+    access_token: str | None = field(repr=False)
 
     def __post_init__(self) -> None:
-        """Require canonical local routing and authentication even for direct callers."""
+        """Require canonical local routing and valid auth metadata even for direct callers."""
         _resource_id(self.sandbox_id, "sbx")
         if type(self.port) is not int or not 1024 <= self.port <= 65535 or self.port == 8080:
             raise ProtocolError()
@@ -102,20 +112,21 @@ class ServiceConnection:
         match = re.fullmatch(
             rf"http://127\.0\.0\.1:([1-9][0-9]{{0,4}})/services/{self.port}/", self.url,
         ) if isinstance(self.url, str) else None
-        if match is None or int(match[1]) > 65535 or self.auth_required is not True:
+        if match is None or int(match[1]) > 65535:
             raise ProtocolError()
-        if not isinstance(self.access_token, str) or re.fullmatch(r"[A-Za-z0-9_-]{43}", self.access_token) is None:
-            raise ProtocolError()
+        _validate_endpoint_auth(self.auth_required, self.access_token)
 
     @classmethod
     def from_payload(
         cls, payload: object, *, expected_id: str | None = None, expected_port: int | None = None,
     ) -> "ServiceConnection":
-        """Validate authenticated service metadata against the requested identity and port."""
+        """Validate service auth metadata against the requested identity and port."""
         data = _object(payload)
+        if "access_token" not in data:
+            raise ProtocolError()
         connection = cls(
             _resource_id(data.get("sandbox_id"), "sbx", expected_id), data.get("port"),
-            data.get("url"), data.get("auth_required"), data.get("access_token"),
+            data.get("url"), data.get("auth_required"), data["access_token"],
         )
         if expected_port is not None and connection.port != expected_port:
             raise ProtocolError()

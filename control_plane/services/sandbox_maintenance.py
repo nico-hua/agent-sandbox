@@ -39,8 +39,14 @@ from control_plane.domain.maintenance import (
 )
 from control_plane.domain.sandbox import SandboxLifecycleRecord
 from control_plane.runtime.base_runtime import SandboxRuntime
-from control_plane.services.endpoint_access import verified_endpoint_credential
-from control_plane.services.sandbox_queries import identities_match, read_lifecycle_record
+from control_plane.services.endpoint_access import (
+    is_legacy_endpoint,
+    verified_endpoint_token,
+)
+from control_plane.services.sandbox_queries import (
+    identities_match,
+    read_lifecycle_record,
+)
 from control_plane.services.workspace_service import WorkspaceService
 from control_plane.storage.base import (
     LifecycleRecordNotFound,
@@ -365,10 +371,14 @@ class SandboxMaintenance:
                 credential = await self._store.get_credential(sandbox_id, candidate.transaction_id)
             except Exception as error:
                 raise SandboxMetadataUnavailable(sandbox_id) from error
-            # Old pending resources are not upgraded. A new credential or a
-            # protected marker requires both sides to agree before activation.
-            if endpoint.auth_required or credential is not None:
-                await verified_endpoint_credential(self._store, candidate, endpoint)
+            if is_legacy_endpoint(endpoint):
+                if credential is not None:
+                    raise SandboxEndpointAuthUnavailable()
+            else:
+                try:
+                    verified_endpoint_token(candidate, endpoint, credential)
+                except SandboxMetadataConflict:
+                    return SandboxPendingRecoveryItem(sandbox_id, "skipped", "sandbox_identity_mismatch")
         except DockerUnavailable:
             return SandboxPendingRecoveryItem(sandbox_id, "failed", "docker_unavailable")
         except SandboxMetadataUnavailable:

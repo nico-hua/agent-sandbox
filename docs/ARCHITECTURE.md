@@ -80,7 +80,7 @@ flowchart TB
     DNS["DNS：仅请求 IPv4 结果"]
     Target["白名单域名的已验证 IPv4 TCP 80 / 443 目标"]
     Client -->|"创建 / 查询 / 入口 / 续期 / 删除 / readyz"| API
-    Client -->|"实例 Token：127.0.0.1 动态入口"| Entry
+    Client -->|"127.0.0.1 动态入口，默认使用实例 Token"| Entry
     Probe -->|"核验入口后请求 /healthz"| Entry
     Daemon -->|"编排与核验"| Instance
     Guard -->|"每次连接重新解析"| DNS
@@ -130,11 +130,11 @@ Runtime 创建成功后，Service 按原事务、版本和 pending 状态确认 
 
 ### 受控 HTTP 服务访问
 
-调用方通过管理员认证请求 `GET /v1/sandboxes/{id}/services/{port}/endpoint`，Service 复用原入口的 Runtime 事实、Store 身份和实例凭据核验，再校验服务能力；只读接口不连接应用、不执行命令、不修改 schema 或生命周期。成功返回 `sandbox_id`、`port`、`http://127.0.0.1:<入口端口>/services/<port>/`、`auth_required=true` 和原实例 Token，响应 `Cache-Control: no-store`。端口限真正整数 1024～65535，排除 Agent 的 8080；非法端口 400，旧能力 409 `sandbox_service_unsupported`，查询超时 504 `sandbox_service_endpoint_timeout`，其他身份、凭据和入口错误沿原领域映射。
+调用方通过管理员认证请求 `GET /v1/sandboxes/{id}/services/{port}/endpoint`，Service 复用原入口的 Runtime 事实、Store 身份和实例凭据核验，再校验服务能力；只读接口不连接应用、不执行命令、不修改 schema 或生命周期。成功返回 `sandbox_id`、`port`、`http://127.0.0.1:<入口端口>/services/<port>/`、实例的 `auth_required` 和可空的 `access_token`，响应 `Cache-Control: no-store`。端口限真正整数 1024～65535，排除 Agent 的 8080；非法端口 400，旧能力 409 `sandbox_service_unsupported`，查询超时 504 `sandbox_service_endpoint_timeout`，其他身份、凭据和入口错误沿原领域映射。
 
-调用方以实例 Token 直接向 Nginx 访问应用，Python SDK 只返回独立不可变 `ServiceConnection`，不代发应用请求。Nginx 校验原始 URI、剥离服务前缀后，只向固定 `sandbox:<port>` 转发普通 HTTP；点段、编码分隔符、反斜杠、绝对形式和 Upgrade 均拒绝。应用 `/healthz` 同样要求认证，只有根路径精确 `GET /healthz` 匿名。代理移除认证及 Forwarded 等平台头，忽略并隐藏 X-Accel 控制响应，禁用请求重试和重定向改写；每实例应用最多并发 8 个、请求体 10 MiB、请求头缓冲 32 KiB，建连 2 秒、上游读写空闲 30 秒、下行空闲 40 秒。应用请求数据不经过 Control 或 Docker SDK。
+调用方按实例的认证方式直接向 Nginx 访问应用，Python SDK 只返回独立不可变 `ServiceConnection`，不代发应用请求。Nginx 校验原始 URI、剥离服务前缀后，只向固定 `sandbox:<port>` 转发普通 HTTP；点段、编码分隔符、反斜杠、绝对形式和 Upgrade 均拒绝。受保护实例的应用 `/healthz` 同样要求认证，只有根路径精确 `GET /healthz` 匿名。代理移除认证及 Forwarded 等平台头，忽略并隐藏 X-Accel 控制响应，禁用请求重试和重定向改写；每实例应用最多并发 8 个、请求体 10 MiB、请求头缓冲 32 KiB，建连 2 秒、上游读写空闲 30 秒、下行空闲 40 秒。应用请求数据不经过 Control 或 Docker SDK。
 
-动态入口继续使用 `agent-sandbox-proxy:dev`，镜像新增 `io.agent-sandbox.proxy-services-version=1`，与原认证版本共同预检并固定实际镜像 ID；新实例自有资源保存 `io.agent-sandbox.endpoint-services-version=1`。查询核对实际镜像与全部存留自有角色标记，不按当前 tag 推断旧容器。旧认证实例原命令、文件能力保留，新接口明确要求重建；能力矛盾拒绝交付，不降级放行。固定 Compose、既有实例、网络与工作区不自动改造。
+动态入口继续使用 `agent-sandbox-proxy:dev`，镜像新增 `io.agent-sandbox.proxy-services-version=1`，与原认证版本共同预检并固定实际镜像 ID；新实例自有资源保存 `io.agent-sandbox.endpoint-services-version=1`。查询核对实际镜像与全部存留自有角色标记，不按当前 tag 推断旧容器。旧认证实例原命令、文件能力保留，新接口明确要求重建；能力矛盾拒绝交付，不降级放行。既有实例、网络与工作区不自动改造。
 
 应用需监听容器内 `0.0.0.0`，连接查询和 Agent ready 都不能证明应用可用。公开路径前缀、HTML 资源、重定向和 Cookie 由应用自行兼容；无 WebSocket、原始 TCP 或长期服务托管。新版 Agent 后台命令可显式配置最长 24 小时，缺省 5 分钟，同步与 SSE 默认及上限均为 30 秒；任务与 sandbox TTL 独立，取消需等待收尾，暂停不重置任务期限。Token 具备同实例 Agent 执行权限，不是按服务或只读授权，不应交给不可信应用用户；TTL 到期与暂停不瞬时撤销凭据。协议、调用例和排查见 [服务入口 API](control_plane/API.md#查询受控-http-服务入口)、[Python SDK](sdk/python.md#访问实例内的-http-服务) 与 [Docker 实现](control_plane/RUNBOOK.md#受控-http-服务入口)。
 
@@ -166,9 +166,7 @@ SQLite 与 Docker 没有跨系统原子事务。异步调用被取消也不代�
 - 动态 sandbox 只接入专属 internal 网络，不发布宿主端口；Nginx 通过双网连接提供 loopback 动态入口。入口代理不承担出口白名单策略。
 - Sandbox 采用非 root、只读根文件系统、有限 CPU/内存/PID、受限 tmpfs、drop ALL capabilities 和 no-new-privileges；workspace 是显式可写挂载。资源上限不代表全局容量预留。
 - Agent 与用户进程同用户运行，文件 API 的 workspace 路径约束不限制命令本身。现有进程组取消不覆盖逃离原组的后代，也不保证持有管道的后代全部被回收。
-- 当前控制面使用单管理员 Bearer key，仅精确 `GET /healthz` 匿名；新动态执行入口要求独立实例 Token，代理移除认证头后转发；管理 key 不传给 Agent 或用户进程。旧实例／固定 Compose 未改造，容器内部 Agent 仍无权限分离。尚无多租户授权和审计，只用于可信本机开发。域名标签、Docker 标签和进程锁分别服务于策略、归属和运行互斥，不能替代认证或完整隔离。
-
-固定 Compose 是另一条独立开发链路，入口为 `127.0.0.1:18081`，沿用固定网络和 workspace。控制面不接管这套已有资源；它与动态实例共享 Agent 协议，但资源装配和所有权独立，不能将动态实例配置直接套作 Compose 配置清单。
+- 当前控制面使用单管理员 Bearer key，仅精确 `GET /healthz` 匿名；新动态执行入口默认要求独立实例 Token，创建时由可信配置 `AGENT_SANDBOX_INSTANCE_AUTH_ENABLED` 决定，代理移除认证头后转发；管理 key 不传给 Agent 或用户进程。旧实例未改造，容器内部 Agent 仍无权限分离。尚无多租户授权和审计，只用于可信本机开发。域名标签、Docker 标签和进程锁分别服务于策略、归属和运行互斥，不能替代认证或完整隔离。
 
 ## 当前限制与后续方向
 

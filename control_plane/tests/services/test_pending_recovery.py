@@ -341,3 +341,40 @@ async def test_invalid_recovery_limit_fails_before_runtime_or_store_access(store
     with pytest.raises(ValueError):
         await SandboxService(runtime, store).recover_pending_once(limit=limit)
     assert runtime.calls == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fault", [None, "credential", "digest", "marker", "transaction", "required", "token", "missing_marker"])
+async def test_disabled_pending_requires_original_identity_and_absent_credential(store, fault):
+    """Explicit disabled evidence can activate only the original pending transaction without a secret."""
+    from unittest.mock import AsyncMock
+    from control_plane.domain.endpoint import SandboxAccessCredential
+    from control_plane.domain.errors import SandboxEndpointAuthUnavailable, SandboxMetadataConflict
+
+    runtime = RecoveryRuntime()
+    record = await add_pending(store, runtime)
+    if fault == "credential":
+        await store.delete(record.sandbox_id, record.transaction_id, expected_version=0)
+        await store.create(record, credential=SandboxAccessCredential(record.sandbox_id, record.transaction_id, "A" * 43))
+    endpoint = SandboxEndpoint(
+        record.sandbox_id, "http://127.0.0.1:49153", auth_version="disabled-v1",
+        transaction_id=record.transaction_id, created_at=record.created_at,
+    )
+    changes = {
+        "digest": {"credential_digest": "0" * 64}, "marker": {"auth_version": "unknown"},
+        "transaction": {"transaction_id": "txn_" + "a" * 32}, "required": {"auth_required": True},
+        "token": {"access_token": "A" * 43}, "missing_marker": {"auth_version": None},
+    }
+    runtime.get_endpoint = AsyncMock(return_value=replace(endpoint, **changes.get(fault, {})))
+    service = SandboxService(runtime, store, clock=lambda: NOW)
+    item = await service.recover_pending(record.sandbox_id)
+    assert item.outcome == ("recovered" if fault is None else "skipped")
+    if fault == "transaction":
+        assert item.reason == "sandbox_identity_mismatch"
+    assert (await store.get(record.sandbox_id)).management_state == ("active" if fault is None else "pending")
+    if fault is None:
+        result = await service.get_endpoint(record.sandbox_id)
+        assert result.auth_required is False and result.access_token is None
+    else:
+        with pytest.raises((SandboxEndpointAuthUnavailable, SandboxMetadataConflict)):
+            await service.get_endpoint(record.sandbox_id)

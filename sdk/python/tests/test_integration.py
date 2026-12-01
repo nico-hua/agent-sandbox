@@ -18,6 +18,7 @@ class AgentAuthorizationAudit(httpx.BaseTransport):
         self._transport = httpx.HTTPTransport(trust_env=False, retries=0)
         self.command_requests = 0
         self.file_requests = 0
+        self.auth_required = True
         self.authorization_seen = False
         self.admin_authorization_seen = False
 
@@ -34,8 +35,10 @@ class AgentAuthorizationAudit(httpx.BaseTransport):
             )
             # Evaluate secret-bearing values only transiently; retained observations
             # and failure messages contain counts or booleans, never credentials.
-            if not request.headers.get("authorization", "").startswith("Bearer "):
+            if self.auth_required and not request.headers.get("authorization", "").startswith("Bearer "):
                 raise AssertionError("Agent request lacks instance Authorization")
+            if not self.auth_required and "authorization" in request.headers:
+                raise AssertionError("Anonymous Agent request carried Authorization")
             if self.admin_authorization_seen:
                 raise AssertionError("Agent request carried the admin credential")
         return self._transport.handle_request(request)
@@ -107,6 +110,7 @@ def test_workspace_reuse_lifecycle(
         first = client.create_sandbox(workspace_id=workspace.workspace_id, ttl_seconds=300)
         sandboxes.append(first)
         assert first.wait_ready(timeout=60).sandbox_id == first.sandbox_id
+        audit.auth_required = first.get_connection().auth_required
         assert first.info.workspace_id == workspace.workspace_id
         assert client.get_sandbox(first.sandbox_id).sandbox_id == first.sandbox_id
         assert client.get_workspace(workspace.workspace_id).workspace_id == workspace.workspace_id
@@ -148,6 +152,7 @@ def test_workspace_reuse_lifecycle(
         sandboxes.append(second)
         assert second.sandbox_id != first.sandbox_id
         second.wait_ready(timeout=60)
+        audit.auth_required = second.get_connection().auth_required
         assert second.read_file(path) == original
         updated = second.run(["sh", "-c", "printf '%s' sdk-second-holder > /workspace/sdk-integration.bin"])
         assert updated.exit_code == 0
@@ -158,7 +163,6 @@ def test_workspace_reuse_lifecycle(
         workspace = None
         assert audit.command_requests >= 3
         assert audit.file_requests >= 4
-        assert audit.authorization_seen
         assert not audit.admin_authorization_seen
     except APIError as error:
         diagnostic_ids = [value for value in (error.sandbox_id, error.workspace_id) if value]

@@ -18,7 +18,6 @@ from control_plane.config.defaults import (
     DEFAULT_REAPER_INTERVAL_SECONDS,
 )
 
-
 CONTROL_PLANE_DIR = Path(__file__).resolve().parents[1]
 ENV_FILE = CONTROL_PLANE_DIR / ".env"
 DEFAULT_DATABASE_PATH = CONTROL_PLANE_DIR / ".local" / "lifecycle.sqlite3"
@@ -75,6 +74,7 @@ class ControlPlaneSettings:
     additional_environments: Mapping[str, str] | None = field(default=None, metadata={"parse": _parse_environments})
     api_key: object = field(default=UNSET_API_KEY, repr=False)
     auth_enabled: bool = field(default=False, metadata={"parse": _parse_bool})
+    instance_auth_enabled: bool = field(default=True, metadata={"parse": _parse_bool})
 
     def __post_init__(self) -> None:
         """Check runtime selection, deadlines and maintenance options before startup."""
@@ -82,6 +82,8 @@ class ControlPlaneSettings:
             raise ValueError("AGENT_SANDBOX_RUNTIME only supports docker")
         if type(self.auth_enabled) is not bool:
             raise ValueError("auth_enabled must be a boolean")
+        if type(self.instance_auth_enabled) is not bool:
+            raise ValueError("instance_auth_enabled must be a boolean")
         for name in ("readiness_timeout", "sandbox_query_timeout"):
             seconds = getattr(self, name)
             if type(seconds) not in (float, int) or not 0 < seconds < math.inf:

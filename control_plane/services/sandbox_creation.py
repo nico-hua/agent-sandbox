@@ -58,6 +58,7 @@ def build_spec(
     created_at: datetime,
     id_factory: Callable[[], str],
     transaction_id_factory: Callable[[], str],
+    *, instance_auth_enabled: bool,
 ) -> SandboxSpec:
     """Allocate the identities, initial deadline and credential for an admitted attempt."""
     expires_at = created_at + timedelta(seconds=options.ttl_seconds)
@@ -73,7 +74,8 @@ def build_spec(
         resources=options.resources,
         environment=options.environment,
         network=options.network,
-        access_token=secrets.token_urlsafe(32),
+        instance_auth_enabled=instance_auth_enabled,
+        access_token=secrets.token_urlsafe(32) if instance_auth_enabled else None,
     )
 
 
@@ -105,7 +107,10 @@ class SandboxCreation:
         )
         # Persist pending for recovery before creating resources and confirming active.
         # The management state active does not imply the Agent health state ready.
-        credential = SandboxAccessCredential(sandbox_id, spec.transaction_id, spec.access_token)
+        credential = (
+            SandboxAccessCredential(sandbox_id, spec.transaction_id, spec.access_token)
+            if spec.instance_auth_enabled else None
+        )
         await self._prewrite(record, spec.workspace, credential=credential)
         await self._create_runtime(spec, record)
         await self._activate(record)

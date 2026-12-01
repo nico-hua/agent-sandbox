@@ -1,10 +1,24 @@
 # Sandbox Agent API 与 curl 示例
 
-本页对应 [Agent 路由](../../sandbox_agent/server/handler.go)、[命令处理](../../sandbox_agent/server/command_handler.go)、[SSE](../../sandbox_agent/server/command_stream.go) 和 [文件处理](../../sandbox_agent/server/file_handler.go) 的当前实现。内部数据流、安全边界和部署约束见 [设计](DESIGN.md)。动态实例由入口代理校验独立实例 Token。固定 Compose 只面向本机 Linux/WSL 开发，使用无认证的 loopback 入口。管理员 Bearer key 仅发送给控制面。
+本页对应 [Agent 路由](../../sandbox_agent/server/handler.go)、[命令处理](../../sandbox_agent/server/command_handler.go)、[SSE](../../sandbox_agent/server/command_stream.go) 和 [文件处理](../../sandbox_agent/server/file_handler.go) 的当前实现。内部数据流、安全边界和部署约束见 [设计](DESIGN.md)。本文示例使用 Linux/WSL 上的 Bash 和 curl。
+
+## 配置实例入口与认证
+
+### 控制面创建的动态实例
+
+1. **向控制面查询实例入口。** 取创建实例时返回的 `sandbox_id`，用 GET 请求 `http://127.0.0.1:18083/v1/sandboxes/{sandbox_id}/endpoint`，将路径中的占位符替换为实际 ID。控制面默认允许匿名查询。若已启用管理员认证，这一步使用 `control_plane/.env` 中的 `AGENT_SANDBOX_API_KEY` 作为 Bearer Token。
+2. **从响应确认地址和认证方式。** 将 `data.url` 用作请求基地址（下文的 `BASE_URL`）。查看 `data.auth_required`：为 `true` 时，保存同一响应的 `data.access_token`（下文的 `ACCESS_TOKEN`）；为 `false` 时，`data.access_token` 为 `null`。切换实例时重新查询。
+3. **配置后续请求。** 受保护实例在 HTTP 客户端中选择 **Bearer Token** 认证，在 Token 栏只填 `data.access_token` 的值。若手动配置请求头，名称填 `Authorization`，值填 `Bearer`、一个空格和实例 Token。例如，执行命令时向实例基地址下的 `/v1/commands:run` 发送 POST，命令参数放在 JSON 请求体中。匿名实例选择“无认证”，省略下文 curl 示例的 `Authorization` 请求头。
+
+控制面默认创建受保护的实例。在 `control_plane/.env` 设置 `AGENT_SANDBOX_INSTANCE_AUTH_ENABLED=false` 并重启控制面后，新实例使用匿名入口。已有实例继续沿用创建时的设置。
+
+命令、SSE、后台任务和文件请求共用实例入口策略。启用认证时，实例入口的 Nginx 校验 Token 后移除认证头，再把请求转给 Go Agent。精确的 `GET /healthz` 允许匿名访问。[入口代理配置](../../ingress_proxy/proxy.conf.template)
+
+**遇到 401 时看请求地址。** 查询控制面的 `/endpoint` 返回 401，检查管理员 key。调用实例的 `/v1/commands:run` 返回 401，检查请求头是否带上同一实例的 Token，此时命令还未执行。如果刚创建实例时查询入口返回 503，稍后重试。[控制面 API](../control_plane/API.md)
+
+按实例认证模式选择可直接运行的 curl 示例，见[本机手动验证](#本机手动验证)。
 
 ## 地址与职责
-
-固定 Compose 入口为 `http://127.0.0.1:18081`。控制面创建的动态实例，应按 [README 快速开始](../../README.md#快速开始) 创建实例、有限重试查询 endpoint，再将返回的 `url` 作为下文 `BASE_URL`；动态入口的每个执行／文件请求还必须附加 `Authorization: Bearer <access_token>`（来自同一 endpoint 响应），不能使用管理员 key。下文不带认证头的 curl 示例针对固定 Compose。`ready` 与入口可用不是同一个探测结果，endpoint 未就绪时可能返回 503。
 
 Agent 提供以下路由。实例创建、状态查询、endpoint、续期和删除使用控制面的 URL，协议见 [控制面 API](../control_plane/API.md)，不发送到 Agent。
 
@@ -62,7 +76,7 @@ Agent 未知路由也返回 HTTP 404。方法错误返回 HTTP 405 并保留 `Al
 | 字段 | 类型 | 缺省值与约束 |
 | --- | --- | --- |
 | `argv` | string array | 必填；至少一个元素，`argv[0]` 不能是空字符串。直接执行程序及参数，不隐式使用 shell |
-| `cwd` | string | 省略或空字符串时继承 Agent 工作目录；镜像和固定 Compose 中为 `/workspace`。可显式指定绝对或相对目录，不限于 workspace |
+| `cwd` | string | 省略或空字符串时继承 Agent 工作目录；控制面创建的实例中为 `/workspace`。可显式指定绝对或相对目录，不限于 workspace |
 | `env` | object of string values | 在 Agent 继承环境上覆盖或增加，变量名大小写敏感；空值可覆盖为 `""`，不修改 Agent 环境 |
 | `stdin` | string | 缺省为空；解码后的内容作为 stdin，读完 EOF。不是交互式输入流 |
 | `timeout_ms` | integer | 同步/SSE 缺省 30000，允许 1～30000 毫秒；后台提交缺省 300000，允许 1～86400000 毫秒（24 小时）；执行 context 的取消期限，不是响应的硬期限 |
@@ -195,7 +209,7 @@ HTTP 流一旦开始，失败事件仍为 HTTP 200，调用方必须读取终止
 调用方分别维护两条流的偏移，只在成功处理数据后推进到对应 `next_offset`。读取不消费服务端游标，相同偏移可重读，也不占用执行额度；读取断开不会取消任务。每流保留追加顺序，但不保证两流间的全局顺序。字节块可能切开 UTF-8 字符或一行文本，应先逐流拼接原始字节再解码。接口只能读取程序已写出的数据，Python 应使用 `-u` 或显式 flush。
 
 ```bash
-curl -i "$BASE_URL/v1/commands/$COMMAND_ID/output?stdout_offset=0&stderr_offset=0&limit=16384"
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i "$BASE_URL/v1/commands/$COMMAND_ID/output?stdout_offset=0&stderr_offset=0&limit=16384"
 # 下次分别使用响应中 stdout/stderr 的 next_offset。
 ```
 
@@ -208,21 +222,20 @@ curl -i "$BASE_URL/v1/commands/$COMMAND_ID/output?stdout_offset=0&stderr_offset=
 Agent 关闭时也会取消后台任务，并与 HTTP 关闭共享最多 5 秒的等待预算。超过预算会报告关闭失败，不能视为所有进程已经清理；仍受既有后代进程与管道边界约束。
 
 ```bash
-curl -i -H 'Content-Type: application/json' \
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i -H 'Content-Type: application/json' \
   -d '{"argv":["sh","-c","printf background"],"timeout_ms":300000}' \
   "$BASE_URL/v1/commands"
 
 # 将返回的 command_id 填入变量；只查询或取消已确认的任务。
 COMMAND_ID=cmd_0123456789abcdef0123456789abcdef
-curl -i "$BASE_URL/v1/commands/$COMMAND_ID"
-curl -i -X POST "$BASE_URL/v1/commands/$COMMAND_ID/cancel"
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i "$BASE_URL/v1/commands/$COMMAND_ID"
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i -X POST "$BASE_URL/v1/commands/$COMMAND_ID/cancel"
 ```
 
 在 Python 环境启动最多运行 10 分钟的 HTTP 服务，可显式提交：
 
 ```bash
-curl -i -H 'Content-Type: application/json' \
-  -H "Authorization: Bearer $ACCESS_TOKEN" \
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i -H 'Content-Type: application/json' \
   -d '{"argv":["python3","-u","-m","http.server","3000","--bind","0.0.0.0"],"timeout_ms":600000,"max_output_bytes_per_stream":65536}' \
   "$BASE_URL/v1/commands"
 ```
@@ -259,25 +272,13 @@ curl -i -H 'Content-Type: application/json' \
 
 ## 本机手动验证
 
-以下 Bash/curl 示例面向 Linux/WSL。固定 Compose 启动会创建或复用固定网络、持久卷，并构建/启动开发容器；已有实例的迁移检查应只使用只读命令，不为了检查而重建。
+在 Linux/WSL 上按[快速开始](../../README.md#快速开始)启动控制面并创建 sandbox，已有实例可直接使用其 ID。
 
-从仓库根目录检查配置并启动一个固定开发实例：
+### 示例变量
 
-```bash
-docker compose -f deploy/local/compose.yml config --quiet
-./deploy/local/run-local.sh
-docker compose -f deploy/local/compose.yml ps
-docker network inspect agent-sandbox-internal --format '{{.Driver}} {{.Internal}}'
-```
-
-启动脚本从自身位置定位 Compose，以 `--wait --wait-timeout 30` 等待服务健康，并拒绝与预期 `bridge true` 不符的固定网络。固定 Compose 不属于控制面 DELETE API 的管理范围；不要用这些启动命令替代动态实例的创建接口。
-
-### 示例变量与入口
-
-固定实例启动后，在同一个 WSL Bash 终端设置变量。HTTP 命令接口没有认证，切勿对不可信网络开放：
+将实例入口返回的 `data.url` 设为 `BASE_URL`。每组示例只执行一种：`data.auth_required` 为 `false` 时直接复制“无认证”命令；为 `true` 时，将同一响应的 `data.access_token` 设为 `ACCESS_TOKEN`，展开“使用实例 Token”运行。如果终端使用 HTTP 代理，请将 `127.0.0.1` 加入 `no_proxy`。在同一终端设置文件示例所需的名称。
 
 ```bash
-BASE_URL='http://127.0.0.1:18081'
 TEST_ID="$(date +%s)-$$"
 INPUT="curl-demo-$TEST_ID.txt"
 OUTPUT="curl-demo-$TEST_ID-upper.txt"
@@ -285,19 +286,19 @@ BIN="curl-demo-$TEST_ID.bin"
 LINK="curl-demo-$TEST_ID-escape"
 ```
 
-对于控制面创建的动态实例，无需启动 Compose；按 [README 快速开始](../../README.md#快速开始) 取得 endpoint 后，将 `BASE_URL` 改为返回的 `url`，并为下文每个命令、文件、SSE 与后台任务请求添加 `-H "Authorization: Bearer $ACCESS_TOKEN"`；`ACCESS_TOKEN` 来自该实例 endpoint，不是管理员 key。健康路径只有精确 GET /healthz 匿名。入口 503 时需先在有限期限内重试查询；地址仅供本机 WSL 开发。
-
 保持这些变量在同一终端中，逐段运行后续命令。TEST_ID 用于生成不同文件名；文件 API 不会覆盖同名文件。下文的 sh 是客户端在 argv 中明确指定的程序，Agent 不会隐式执行 Shell。命令接口的 HTTP 200 也不代表命令退出码一定为 0，应同时检查 `data.exit_code`。
 
 ### 健康检查和命令执行
 
 ```bash
-curl -i "$BASE_URL/healthz"
+curl --noproxy 127.0.0.1 -i "$BASE_URL/healthz"
 ```
 
 预期 HTTP 200，`data.status` 为 `ok`。
 
 不传 cwd 时默认工作目录为 /workspace；显式指定 /tmp 则应改变工作目录：
+
+**无认证**
 
 ```bash
 curl -i -H 'Content-Type: application/json' \
@@ -306,7 +307,21 @@ curl -i -H 'Content-Type: application/json' \
   -d '{"argv":["pwd"],"cwd":"/tmp"}' "$BASE_URL/v1/commands:run"
 ```
 
+<details>
+<summary>使用实例 Token</summary>
+
+```bash
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i -H 'Content-Type: application/json' \
+  -d '{"argv":["pwd"]}' "$BASE_URL/v1/commands:run"
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i -H 'Content-Type: application/json' \
+  -d '{"argv":["pwd"],"cwd":"/tmp"}' "$BASE_URL/v1/commands:run"
+```
+
+</details>
+
 两次均应返回 HTTP 200、exit_code 0；stdout 分别为 /workspace 和 /tmp，均以换行结尾。无效 cwd 由 CommandRunner 拒绝：
+
+**无认证**
 
 ```bash
 curl -i -H 'Content-Type: application/json' \
@@ -314,7 +329,20 @@ curl -i -H 'Content-Type: application/json' \
   "$BASE_URL/v1/commands:run"
 ```
 
+<details>
+<summary>使用实例 Token</summary>
+
+```bash
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i -H 'Content-Type: application/json' \
+  -d '{"argv":["pwd"],"cwd":"/workspace/does-not-exist"}' \
+  "$BASE_URL/v1/commands:run"
+```
+
+</details>
+
 预期 HTTP 500，文案为 `command could not be started`。argv 参数中的空格和 Shell 特殊字符应作为普通文本传入：
+
+**无认证**
 
 ```bash
 curl -i -H 'Content-Type: application/json' \
@@ -322,7 +350,20 @@ curl -i -H 'Content-Type: application/json' \
   "$BASE_URL/v1/commands:run"
 ```
 
+<details>
+<summary>使用实例 Token</summary>
+
+```bash
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i -H 'Content-Type: application/json' \
+  -d '{"argv":["printf","%s","$HOME; *.txt"]}' \
+  "$BASE_URL/v1/commands:run"
+```
+
+</details>
+
 预期 HTTP 200，stdout 原样为 $HOME; *.txt。下面显式执行 sh，验证 env 覆盖、stdin、多流输出：
+
+**无认证**
 
 ```bash
 curl -i -H 'Content-Type: application/json' \
@@ -330,7 +371,20 @@ curl -i -H 'Content-Type: application/json' \
   "$BASE_URL/v1/commands:run"
 ```
 
+<details>
+<summary>使用实例 Token</summary>
+
+```bash
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i -H 'Content-Type: application/json' \
+  -d '{"argv":["sh","-c","printf \"%s:\" \"$DEMO_NAME\"; cat; printf warning >&2"],"env":{"DEMO_NAME":"sandbox"},"stdin":"hello\n"}' \
+  "$BASE_URL/v1/commands:run"
+```
+
+</details>
+
 预期 HTTP 200、exit_code 0、stdout 为 sandbox:hello 加换行，stderr 为 warning。env 只影响该次命令。所有可选字段还可放在同一请求中：
+
+**无认证**
 
 ```bash
 curl -i -H 'Content-Type: application/json' \
@@ -338,7 +392,20 @@ curl -i -H 'Content-Type: application/json' \
   "$BASE_URL/v1/commands:run"
 ```
 
+<details>
+<summary>使用实例 Token</summary>
+
+```bash
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i -H 'Content-Type: application/json' \
+  -d '{"argv":["sh","-c","printf \"%s:\" \"$DEMO_NAME\"; cat"],"cwd":"/tmp","env":{"DEMO_NAME":"combined"},"stdin":"input","timeout_ms":3000,"max_output_bytes_per_stream":1024}' \
+  "$BASE_URL/v1/commands:run"
+```
+
+</details>
+
 预期 HTTP 200、exit_code 0、stdout 为 combined:input。分别检查自定义超时、输出上限和普通非零退出：
+
+**无认证**
 
 ```bash
 curl -i -H 'Content-Type: application/json' \
@@ -352,7 +419,26 @@ curl -i -H 'Content-Type: application/json' \
   "$BASE_URL/v1/commands:run"
 ```
 
+<details>
+<summary>使用实例 Token</summary>
+
+```bash
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i -H 'Content-Type: application/json' \
+  -d '{"argv":["sleep","2"],"timeout_ms":100}' \
+  "$BASE_URL/v1/commands:run"
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i -H 'Content-Type: application/json' \
+  -d '{"argv":["printf","%s","123456"],"max_output_bytes_per_stream":5}' \
+  "$BASE_URL/v1/commands:run"
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i -H 'Content-Type: application/json' \
+  -d '{"argv":["sh","-c","printf out; printf err >&2; exit 7"]}' \
+  "$BASE_URL/v1/commands:run"
+```
+
+</details>
+
 预期依次为 HTTP 504（`command execution timed out`）、HTTP 413（`command output exceeded the limit`）和 HTTP 200（`data.exit_code` 为 7，stdout 为 out，stderr 为 err）。未提供限制时，同步与 SSE 默认超时 30 秒，后台默认 5 分钟，每流输出上限 64 KiB。显式给 0 会被拒绝。
+
+**无认证**
 
 ```bash
 curl -i -H 'Content-Type: application/json' \
@@ -362,7 +448,22 @@ curl -i -H 'Content-Type: application/json' \
   "$BASE_URL/v1/commands:run"
 ```
 
+<details>
+<summary>使用实例 Token</summary>
+
+```bash
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i -H 'Content-Type: application/json' \
+  -d '{"argv":["true"],"timeout_ms":0}' "$BASE_URL/v1/commands:run"
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i -H 'Content-Type: application/json' \
+  -d '{"argv":["true"],"max_output_bytes_per_stream":0}' \
+  "$BASE_URL/v1/commands:run"
+```
+
+</details>
+
 两次均预期 HTTP 400，`data` 为 `null`。下例检查空 argv、无效环境变量名和超过服务端上限的配置。
+
+**无认证**
 
 ```bash
 curl -i -H 'Content-Type: application/json' -d '{"argv":[]}' "$BASE_URL/v1/commands:run"
@@ -372,17 +473,43 @@ curl -i -H 'Content-Type: application/json' -d '{"argv":["true"],"timeout_ms":30
 curl -i -H 'Content-Type: application/json' -d '{"argv":["true"],"max_output_bytes_per_stream":1048577}' "$BASE_URL/v1/commands:run"
 ```
 
+<details>
+<summary>使用实例 Token</summary>
+
+```bash
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i -H 'Content-Type: application/json' -d '{"argv":[]}' "$BASE_URL/v1/commands:run"
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i -H 'Content-Type: application/json' -d '{"argv":[""]}' "$BASE_URL/v1/commands:run"
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i -H 'Content-Type: application/json' -d '{"argv":["true"],"env":{"BAD=NAME":"x"}}' "$BASE_URL/v1/commands:run"
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i -H 'Content-Type: application/json' -d '{"argv":["true"],"timeout_ms":30001}' "$BASE_URL/v1/commands:run"
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i -H 'Content-Type: application/json' -d '{"argv":["true"],"max_output_bytes_per_stream":1048577}' "$BASE_URL/v1/commands:run"
+```
+
+</details>
+
 预期五次均为 HTTP 400，`data` 为 `null`，且均不启动命令。同步与 SSE 最大允许的 `timeout_ms` 为 30000，后台提交上限为 86400000。每流输出上限为 1048576 字节，HTTP 命令请求体最多为 1 MiB。
 
 ### 前台流式命令（SSE）
 
-`POST /v1/commands:stream` 复用同步接口的 JSON 请求字段、参数校验、超时、每流输出上限和命令并发额度。使用 `curl -N`（`--no-buffer`）避免 curl 缓冲响应。这是 POST 接口，不能直接使用浏览器原生 `EventSource`。沿用文首的 `BASE_URL`：
+`POST /v1/commands:stream` 复用同步接口的 JSON 请求字段、参数校验、超时、每流输出上限和命令并发额度。使用 `curl -N`（`--no-buffer`）避免 curl 缓冲响应。这是 POST 接口，不能直接使用浏览器原生 `EventSource`。沿用文首配置的实例地址和认证信息。
+
+**无认证**
 
 ```bash
 curl -N -i --max-time 10 -H 'Content-Type: application/json' \
   -d '{"argv":["sh","-c","printf first; sleep 2; printf second"]}' \
   "$BASE_URL/v1/commands:stream"
 ```
+
+<details>
+<summary>使用实例 Token</summary>
+
+```bash
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -N -i --max-time 10 -H 'Content-Type: application/json' \
+  -d '{"argv":["sh","-c","printf first; sleep 2; printf second"]}' \
+  "$BASE_URL/v1/commands:stream"
+```
+
+</details>
 
 预期 HTTP 200、`Content-Type: text/event-stream`。先看到第一段 stdout，约两秒后看到第二段 stdout，最后收到 `complete` 事件。事件形式如下（输出块边界不保证对应一次 `printf`）：
 
@@ -401,13 +528,28 @@ data: {"exit_code":0}
 
 检查独立的 stderr 和普通非零退出码：
 
+**无认证**
+
 ```bash
 curl -N -sS --max-time 10 -H 'Content-Type: application/json' \
   -d '{"argv":["sh","-c","printf out; printf err >&2; exit 7"]}' \
   "$BASE_URL/v1/commands:stream"
 ```
 
+<details>
+<summary>使用实例 Token</summary>
+
+```bash
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -N -sS --max-time 10 -H 'Content-Type: application/json' \
+  -d '{"argv":["sh","-c","printf out; printf err >&2; exit 7"]}' \
+  "$BASE_URL/v1/commands:stream"
+```
+
+</details>
+
 预期 stdout、stderr 事件分别出现，随后是 `event: complete` 和 `data: {"exit_code":7}`。超时或输出超限发生在流开始后，会发送 `failure` 终止事件；HTTP 状态仍为 200：
+
+**无认证**
 
 ```bash
 curl -N -i --max-time 10 -H 'Content-Type: application/json' \
@@ -418,14 +560,42 @@ curl -N -i --max-time 10 -H 'Content-Type: application/json' \
   "$BASE_URL/v1/commands:stream"
 ```
 
+<details>
+<summary>使用实例 Token</summary>
+
+```bash
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -N -i --max-time 10 -H 'Content-Type: application/json' \
+  -d '{"argv":["sleep","5"],"timeout_ms":100}' \
+  "$BASE_URL/v1/commands:stream"
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -N -i --max-time 10 -H 'Content-Type: application/json' \
+  -d '{"argv":["printf","%s","123456"],"max_output_bytes_per_stream":5}' \
+  "$BASE_URL/v1/commands:stream"
+```
+
+</details>
+
 预期错误码依次为 `command_timeout` 和 `output_limit_exceeded`；后者最多先发送编码了 `12345` 的 stdout 事件。无法启动程序时也会收到 `failure`，错误码为 `command_start_failed`。流开始前的参数错误仍返回 JSON HTTP 错误：
+
+**无认证**
 
 ```bash
 curl -N -i -H 'Content-Type: application/json' \
   -d '{"argv":[]}' "$BASE_URL/v1/commands:stream"
 ```
 
+<details>
+<summary>使用实例 Token</summary>
+
+```bash
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -N -i -H 'Content-Type: application/json' \
+  -d '{"argv":[]}' "$BASE_URL/v1/commands:stream"
+```
+
+</details>
+
 预期 HTTP 400，`data` 为 `null`。测试客户端断开时，可运行下例并在看到第一段输出后按 Ctrl+C。
+
+**无认证**
 
 ```bash
 curl -N -H 'Content-Type: application/json' \
@@ -433,7 +603,47 @@ curl -N -H 'Content-Type: application/json' \
   "$BASE_URL/v1/commands:stream"
 ```
 
+<details>
+<summary>使用实例 Token</summary>
+
+```bash
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -N -H 'Content-Type: application/json' \
+  -d '{"argv":["sh","-c","printf ready; sleep 20"],"timeout_ms":30000}' \
+  "$BASE_URL/v1/commands:stream"
+```
+
+</details>
+
 断开后客户端不会收到终止事件。服务端触发取消，并在 Runner 收尾后释放命令并发额度。管道收尾与慢客户端的期限见 [时间、取消与进程组](DESIGN.md#时间取消与进程组)。此接口没有命令 ID 或断开后的状态查询。
+
+### 后台任务
+
+提交一个最多运行 30 秒的任务，从响应取得 ID，再查询状态、读取输出并请求取消。
+
+**无认证**
+
+```bash
+COMMAND_ID=$(curl -fsS -H 'Content-Type: application/json' \
+  -d '{"argv":["sleep","30"]}' "$BASE_URL/v1/commands" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["command_id"])')
+curl -i "$BASE_URL/v1/commands/$COMMAND_ID"
+curl -i "$BASE_URL/v1/commands/$COMMAND_ID/output?stdout_offset=0&stderr_offset=0&limit=16384"
+curl -i -X POST "$BASE_URL/v1/commands/$COMMAND_ID/cancel"
+```
+
+<details>
+<summary>使用实例 Token</summary>
+
+```bash
+COMMAND_ID=$(curl -H "Authorization: Bearer $ACCESS_TOKEN" -fsS -H 'Content-Type: application/json' \
+  -d '{"argv":["sleep","30"]}' "$BASE_URL/v1/commands" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["command_id"])')
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i "$BASE_URL/v1/commands/$COMMAND_ID"
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i "$BASE_URL/v1/commands/$COMMAND_ID/output?stdout_offset=0&stderr_offset=0&limit=16384"
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i -X POST "$BASE_URL/v1/commands/$COMMAND_ID/cancel"
+```
+
+</details>
 
 ### 上传、相对路径处理与下载
 
@@ -442,6 +652,8 @@ curl -N -H 'Content-Type: application/json' \
 ```json
 {"code":200,"message":"ok","data":null}
 ```
+
+**无认证**
 
 ```bash
 printf 'hello from curl\n' | curl -i --data-binary @- \
@@ -455,9 +667,28 @@ curl -i -H 'Content-Type: application/json' \
 curl -i "$BASE_URL/v1/files?path=$OUTPUT"
 ```
 
+<details>
+<summary>使用实例 Token</summary>
+
+```bash
+printf 'hello from curl\n' | curl -H "Authorization: Bearer $ACCESS_TOKEN" -i --data-binary @- \
+  "$BASE_URL/v1/files?path=$INPUT"
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i -H 'Content-Type: application/json' \
+  -d "{\"argv\":[\"cat\",\"$INPUT\"],\"cwd\":\"/workspace\"}" \
+  "$BASE_URL/v1/commands:run"
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i -H 'Content-Type: application/json' \
+  -d "{\"argv\":[\"sh\",\"-c\",\"tr a-z A-Z < '$INPUT' > '$OUTPUT'\"],\"cwd\":\"/workspace\",\"timeout_ms\":3000,\"max_output_bytes_per_stream\":65536}" \
+  "$BASE_URL/v1/commands:run"
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i "$BASE_URL/v1/files?path=$OUTPUT"
+```
+
+</details>
+
 两个命令均应返回 HTTP 200、exit_code 0；cat 输出 hello from curl，下载结果是 HELLO FROM CURL（末尾有换行），Content-Type 为 application/octet-stream。这也验证相对文件路径按 cwd 解析。文件 API 只能访问 /workspace，但这一约束不适用于命令 API：命令仍可访问 Agent 用户有权限访问的其他容器路径。
 
 二进制往返用 cmp 比较原始字节，不直接在终端显示：
+
+**无认证**
 
 ```bash
 LOCAL_BIN="$(mktemp)"
@@ -468,9 +699,25 @@ curl -fsS "$BASE_URL/v1/files?path=$BIN" -o "$DOWNLOADED_BIN"
 cmp "$LOCAL_BIN" "$DOWNLOADED_BIN" && printf 'binary round trip OK\n'
 ```
 
+<details>
+<summary>使用实例 Token</summary>
+
+```bash
+LOCAL_BIN="$(mktemp)"
+DOWNLOADED_BIN="$(mktemp)"
+printf '\000A\377' > "$LOCAL_BIN"
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i --data-binary @"$LOCAL_BIN" "$BASE_URL/v1/files?path=$BIN"
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -fsS "$BASE_URL/v1/files?path=$BIN" -o "$DOWNLOADED_BIN"
+cmp "$LOCAL_BIN" "$DOWNLOADED_BIN" && printf 'binary round trip OK\n'
+```
+
+</details>
+
 上传应返回 HTTP 200 和 `data: null`。cmp 返回 0 并打印 binary round trip OK。结束后仅清理这两个本地临时文件：rm -- "$LOCAL_BIN" "$DOWNLOADED_BIN"。它不会清理 workspace 卷。
 
 ### 错误与大小限制
+
+**无认证**
 
 ```bash
 printf 'again' | curl -i --data-binary @- "$BASE_URL/v1/files?path=$INPUT"
@@ -478,7 +725,20 @@ curl -i "$BASE_URL/v1/files?path=curl-demo-$TEST_ID-missing.txt"
 curl -i "$BASE_URL/v1/files?path=..%2Fetc%2Fpasswd"
 ```
 
+<details>
+<summary>使用实例 Token</summary>
+
+```bash
+printf 'again' | curl -H "Authorization: Bearer $ACCESS_TOKEN" -i --data-binary @- "$BASE_URL/v1/files?path=$INPUT"
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i "$BASE_URL/v1/files?path=curl-demo-$TEST_ID-missing.txt"
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i "$BASE_URL/v1/files?path=..%2Fetc%2Fpasswd"
+```
+
+</details>
+
 预期依次为 HTTP 409（`file already exists`）、HTTP 404（`file does not exist`）和 HTTP 400（`path must be a relative workspace file path`）。通过命令创建指向 workspace 外的符号链接后，用文件 API 下载会返回 HTTP 403（`file cannot be read from workspace`）。
+
+**无认证**
 
 ```bash
 curl -i -H 'Content-Type: application/json' \
@@ -487,11 +747,35 @@ curl -i -H 'Content-Type: application/json' \
 curl -i "$BASE_URL/v1/files?path=$LINK"
 ```
 
+<details>
+<summary>使用实例 Token</summary>
+
+```bash
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i -H 'Content-Type: application/json' \
+  -d "{\"argv\":[\"ln\",\"-s\",\"/etc/passwd\",\"/workspace/$LINK\"]}" \
+  "$BASE_URL/v1/commands:run"
+curl -H "Authorization: Bearer $ACCESS_TOKEN" -i "$BASE_URL/v1/files?path=$LINK"
+```
+
+</details>
+
 上传和下载单文件上限均为 10 MiB（10,485,760 字节）。下例用零字节测试超限，预期 HTTP 413（`file exceeds 10485760 bytes`），且不创建文件。
+
+**无认证**
 
 ```bash
 head -c 10485761 /dev/zero | curl -i --max-time 30 --data-binary @- \
   "$BASE_URL/v1/files?path=curl-demo-$TEST_ID-too-large.bin"
 ```
 
-上传的文件留在持久化的 /workspace 命名卷中。若要验证容器重建后的持久化，记录 TEST_ID，重建后重新设置 BASE_URL、INPUT 和 OUTPUT，再下载原文件；上述文件示例不自动停止容器或删除 volume。清理时只指定自己创建的测试文件。控制面动态实例的生命周期操作见 [控制面 API](../control_plane/API.md)，固定 Compose 实例不属于该 DELETE API 的管理范围。
+<details>
+<summary>使用实例 Token</summary>
+
+```bash
+head -c 10485761 /dev/zero | curl -H "Authorization: Bearer $ACCESS_TOKEN" -i --max-time 30 --data-binary @- \
+  "$BASE_URL/v1/files?path=curl-demo-$TEST_ID-too-large.bin"
+```
+
+</details>
+
+上传的文件保存在该实例挂载的 `/workspace` 卷中。如需在另一个实例读回文件，先创建独立工作区，将两个实例依次绑定到同一个 `workspace_id`，并分别使用各自的入口。清理时只指定自己创建的测试文件。[独立工作区复用](../../README.md#5-独立工作区复用)

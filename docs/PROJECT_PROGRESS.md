@@ -4,6 +4,13 @@
 
 ## 开发进度
 
+### 2026-12-01
+
+- 退役固定 Compose 开发栈，移除 `deploy/`。本机示例通过控制面创建实例并查询 endpoint。独立出口 smoke 迁至 `egress_proxy/tests/`，WSL2 下脚本语法检查和 10 项离线测试通过，未运行公网 smoke。[出口验证](egress_proxy/DESIGN.md#docker-镜像与独立-smoke)
+- 动态入口镜像的构建上下文迁至 `ingress_proxy/`。从仓库根目录独立构建镜像成功，代理配置渲染和分层检查 16 项通过。[入口设计](ingress_proxy/DESIGN.md) · [构建与实现](ingress_proxy/IMPLEMENTATION.md)
+- 动态实例的入口认证可通过 `control_plane/.env` 的 `AGENT_SANDBOX_INSTANCE_AUTH_ENABLED` 配置，默认开启。控制面重启后按新设置创建实例，已有实例保留原模式。显式匿名实例的 Agent 和服务入口均返回 `auth_required: false` 与 `access_token: null`。SDK 根据实例模式发送请求。[运行手册](control_plane/RUNBOOK.md#配置新实例的入口认证)
+- WSL2 默认回归使用临时 SQLite 和 Docker 测试替身，覆盖两种实例共存、重启后查询、待恢复实例、独立工作区和代理配置冲突。控制面 2285 项通过、44 项跳过，SDK 580 项通过、1 项跳过。两个 Go 模块的测试、竞态检测和 vet，以及 Python 编译、Compose 配置和差异检查通过。本轮未运行真实 Docker 集成。
+
 ### 2026-11-23
 
 - 新增离线命令 `control_plane.ops.recover_pending`。命令持同库 RunLock，复用启动恢复的单候选核验和原版本提交。确认只更新指定实例的状态与版本。重复运行时跳过已确认的记录，提交应答丢失或中断时提示重查实际状态。见 [离线恢复手册](control_plane/RUNBOOK.md#离线恢复单个-pending-实例)。

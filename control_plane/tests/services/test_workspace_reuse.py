@@ -607,3 +607,19 @@ async def test_binding_rechecks_workspace_version_after_resolving_image(workspac
     finally:
         release.set()
         await asyncio.gather(creating, return_exceptions=True)
+
+
+@pytest.mark.anyio
+async def test_disabled_entry_retains_exact_workspace_occupancy(workspace_service):
+    """Creating without a credential still binds and releases the original workspace transaction."""
+    _, store, runtime = workspace_service
+    service = SandboxService(runtime, store, instance_auth_enabled=False)
+    workspace = await service.create_workspace()
+    created = await service.create(sandbox.SandboxCreateOptions(workspace_id=workspace.workspace_id))
+    record = await store.get(created.sandbox_id)
+    assert await store.get_credential(created.sandbox_id, record.transaction_id) is None
+    assert (await store.get_workspace(workspace.workspace_id)).sandbox_id == created.sandbox_id
+    entry = await service.get_endpoint(created.sandbox_id)
+    assert entry.auth_required is False and entry.access_token is None
+    await service.delete(created.sandbox_id)
+    assert (await store.get_workspace(workspace.workspace_id)).sandbox_id is None

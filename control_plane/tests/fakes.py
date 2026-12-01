@@ -207,6 +207,24 @@ class FakeLifecycleStore:
         self.credentials.pop(sandbox_id, None)
 
 
+def _endpoint_for(specs: list[SandboxSpec], sandbox_id: str) -> SandboxEndpoint:
+    """Observe the creation-time entry mode and fingerprint without delivering any token."""
+    spec = next((item for item in specs if item.sandbox_id == sandbox_id), None)
+    if spec is None:
+        return SandboxEndpoint(sandbox_id, "http://127.0.0.1:49153")
+    if not spec.instance_auth_enabled:
+        return SandboxEndpoint(
+            sandbox_id, "http://127.0.0.1:49153", auth_version="disabled-v1",
+            transaction_id=spec.transaction_id, created_at=spec.created_at,
+        )
+    return SandboxEndpoint(
+        sandbox_id, "http://127.0.0.1:49153", auth_required=True,
+        transaction_id=spec.transaction_id, created_at=spec.created_at,
+        credential_digest=hashlib.sha256(spec.access_token.encode()).hexdigest(),
+        auth_version="1",
+    )
+
+
 class APIRuntime(SandboxRuntime):
     """Record all backend calls and provide deterministic runtime observations."""
 
@@ -257,15 +275,7 @@ class APIRuntime(SandboxRuntime):
         self.sandbox_ids.append(sandbox_id)
         if self.error is not None:
             raise self.error
-        spec = next((item for item in self.specs if item.sandbox_id == sandbox_id), None)
-        if spec is None:
-            return SandboxEndpoint(sandbox_id, "http://127.0.0.1:49153")
-        return SandboxEndpoint(
-            sandbox_id, "http://127.0.0.1:49153", auth_required=True,
-            transaction_id=spec.transaction_id, created_at=spec.created_at,
-            credential_digest=hashlib.sha256(spec.access_token.encode()).hexdigest(),
-            auth_version="1",
-        )
+        return _endpoint_for(self.specs, sandbox_id)
 
     async def inspect_resources(
         self, sandbox_id: str, *, expected_transaction_id: str,
@@ -406,15 +416,7 @@ class FakeRuntime(SandboxRuntime):
         self.queries.append(sandbox_id)
         if self.error is not None:
             raise self.error
-        spec = next((item for item in self.specs if item.sandbox_id == sandbox_id), None)
-        if spec is None:
-            return SandboxEndpoint(sandbox_id, "http://127.0.0.1:49153")
-        return SandboxEndpoint(
-            sandbox_id, "http://127.0.0.1:49153", auth_required=True,
-            transaction_id=spec.transaction_id, created_at=spec.created_at,
-            credential_digest=hashlib.sha256(spec.access_token.encode()).hexdigest(),
-            auth_version="1",
-        )
+        return _endpoint_for(self.specs, sandbox_id)
 
     async def inspect_resources(
         self, sandbox_id: str, *, expected_transaction_id: str,
@@ -633,13 +635,12 @@ ADMIN = "endpoint-admin-test-key"
 class CredentialRuntime(APIRuntime):
     """Observe credential startup configuration without exposing it in public runtime results."""
 
-    async def get_endpoint(self, sandbox_id):
-        """Return a protected, independently fingerprinted proxy for the created transaction."""
+    async def get(self, sandbox_id):
+        """Return the original lifecycle facts for the requested instance."""
         spec = next(item for item in self.specs if item.sandbox_id == sandbox_id)
-        return SandboxEndpoint(
-            sandbox_id, "http://127.0.0.1:49153", auth_required=True,
-            transaction_id=spec.transaction_id, created_at=spec.created_at,
-            credential_digest=hashlib.sha256(spec.access_token.encode()).hexdigest(), auth_version="1",
+        return replace(
+            self.result, sandbox_id=sandbox_id, transaction_id=spec.transaction_id,
+            created_at=spec.created_at, expires_at=spec.expires_at,
         )
 
 

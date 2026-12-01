@@ -16,9 +16,10 @@ control_plane/
   common/          任务等待与取消收尾
   tests/           API、services、runtime、storage、integration 测试
 sandbox_agent/     独立 Go module，提供命令、SSE、后台任务和文件
+ingress_proxy/     动态入口镜像的 Dockerfile、Nginx 配置模板和启动脚本
 egress_proxy/      独立 Go module，提供 HTTP/CONNECT 出口
+  tests/           独立 Docker 出口 smoke 和离线脚本测试
 sdk/python/        独立同步 SDK 及其测试
-deploy/local/      固定 Compose、动态入口镜像和本地脚本
 examples/          可信自定义镜像及工作区复用示例
 docs/              文档导航、设计、协议、运行手册和进度
 ```

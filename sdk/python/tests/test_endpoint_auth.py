@@ -39,6 +39,8 @@ def test_connection_is_immutable_validated_and_secret_safe():
 
 @pytest.mark.parametrize("updates,missing", [
     ({}, "auth_required"), ({}, "access_token"),
+    ({"auth_required": False}, "access_token"), ({"access_token": None}, "auth_required"),
+    ({"auth_required": 0, "access_token": None}, None),
     ({"auth_required": False}, None), ({"auth_required": 1}, None),
     ({"auth_required": "true"}, None), ({"auth_required": None}, None),
     ({"access_token": None}, None), ({"access_token": "a" * 42}, None),
@@ -46,7 +48,7 @@ def test_connection_is_immutable_validated_and_secret_safe():
     ({"access_token": "a" * 42 + "\n"}, None), ({"access_token": b"a" * 43}, None),
     ({"access_token": True}, None), ({"sandbox_id": OTHER_SBX}, None),
 ])
-def test_missing_false_or_malformed_auth_never_reaches_agent(updates, missing):
+def test_missing_or_malformed_auth_never_reaches_agent(updates, missing):
     """Untrusted credentials cannot downgrade data operations to anonymous requests."""
     payload = endpoint_payload(**updates)
     if missing:
@@ -116,21 +118,23 @@ def test_data_request_requires_an_explicit_validated_connection():
     ("http://127.0.0.1:190010/v1/files", SBX),
     (ENDPOINT + "/v1/files", OTHER_SBX),
 ])
-def test_connection_cannot_authorize_another_origin_or_sandbox(target, identity):
+@pytest.mark.parametrize("required,token", [(True, TOKEN_A), (False, None)])
+def test_connection_cannot_authorize_another_origin_or_sandbox(target, identity, required, token):
     """Explicit connections constrain token delivery to their validated routing identity."""
     recorder = Recorder()
-    connection = EndpointConnection(SBX, ENDPOINT, True, TOKEN_A)
+    connection = EndpointConnection(SBX, ENDPOINT, required, token)
     with recorder.client(api_key=KEY) as client, pytest.raises(ValueError):
         client._request("GET", target, control_plane=False,
                         sandbox_id=identity, connection=connection)
     assert not recorder.requests
 
 
-@pytest.mark.parametrize("authorization,accepted", [
-    (None, False), ("Bearer " + KEY, False), ("Bearer " + TOKEN_A, True),
+@pytest.mark.parametrize("required,authorization,accepted", [
+    (True, None, False), (True, "Bearer " + KEY, False), (True, "Bearer " + TOKEN_A, True),
+    (False, None, True), (False, "Bearer " + KEY, False), (False, "Bearer " + TOKEN_A, False),
 ])
-def test_real_http_audit_requires_instance_auth_without_saving_values(monkeypatch, authorization, accepted):
-    """Integration instrumentation rejects absent/admin auth and records only booleans."""
+def test_real_http_audit_checks_instance_auth_mode_without_saving_values(monkeypatch, required, authorization, accepted):
+    """Integration instrumentation enforces both instance auth modes and excludes the admin key."""
     from test_integration import AgentAuthorizationAudit
 
     recorder = Recorder(httpx.Response(200))
@@ -142,12 +146,13 @@ def test_real_http_audit_requires_instance_auth_without_saving_values(monkeypatc
     monkeypatch.setattr(httpx, "HTTPTransport", local_transport)
     monkeypatch.setenv("SDK_TEST_API_KEY", KEY)
     audit = AgentAuthorizationAudit()
+    audit.auth_required = required
     headers = {} if authorization is None else {"authorization": authorization}
     request = httpx.Request("GET", ENDPOINT + "/v1/files", headers=headers)
     try:
         if accepted:
             audit.handle_request(request)
-            assert audit.authorization_seen
+            assert audit.authorization_seen is required
             assert not audit.admin_authorization_seen
             assert len(recorder.requests) == 1
         else:

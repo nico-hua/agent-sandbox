@@ -44,7 +44,7 @@ flowchart LR
     proxy --> http
 ```
 
-代理与控制面都不是 Agent 的内部模块。固定 Compose 实例通过 `127.0.0.1:18081` 访问；动态实例应先向控制面查询 endpoint，再把命令和文件请求发到该 URL。两种入口后的 Agent 协议相同。
+代理与控制面都不是 Agent 的内部模块。客户端先向控制面查询实例的 endpoint，再把命令和文件请求发到返回的 URL。
 
 ## 模块与启动
 
@@ -157,17 +157,17 @@ handler 另建带命令期限的 context，让等待 channel 的 writer 也能�
 | IdleTimeout       | 60 秒  | keep-alive 空闲连接                       |
 | shutdownTimeout   | 5 秒   | HTTP 关闭与后台 Runner 收尾共享的等待预算 |
 
-`GET /healthz` 返回 HTTP 200 和 `{"code":200,"message":"ok","data":{"status":"ok"}}`，表示 Agent HTTP handler 可响应，不检查 Docker、workspace、剩余命令额度或代理入口。镜像 HEALTHCHECK 从容器内部调用它；Compose 也分别检查 Agent 和代理可达性。
+`GET /healthz` 返回 HTTP 200 和 `{"code":200,"message":"ok","data":{"status":"ok"}}`，表示 Agent HTTP handler 可响应，不检查 Docker、workspace、剩余命令额度或代理入口。镜像 HEALTHCHECK 从容器内部调用它。
 
 main 接收 SIGINT/SIGTERM 后，`server.Run` 显式通知 `Handler` 停止后台提交并取消已接受任务，同时调用 `http.Server.Shutdown`。后台 Runner 和 HTTP 关闭共享最多 5 秒的等待预算，执行额度仅在 Runner 与输出收尾完成后释放。HTTP 超时则 `Close` 强制关闭连接；后台未完成或 HTTP 关闭失败均作为进程错误返回，不宣称全部进程已清理。监听失败也进入同样的后台收尾。仅调用 HTTP Shutdown 不能替代 Handler 的后台生命周期关闭；当前应用直接将 `NewHandler` 返回的 Handler 交给 `server.Run` 管理。
 
 ## 部署约束与验证范围
 
-[固定 Compose](../../deploy/local/compose.yml) 给 Agent 配置非 root、只读根文件系统、全部 capability 移除、`no-new-privileges`、1 CPU、256 MiB 内存及相同 swap 上限、64 个 PID、32 MiB `/tmp` tmpfs 和独立 workspace 命名卷。Agent 仅接入预先核验为 internal bridge 的网络；代理连接该网络和入口网络，仅发布 `127.0.0.1:18081`。[启动脚本](../../deploy/local/run-local.sh) 从自身位置定位 Compose，并检查已有固定网络的类型与 internal 属性。
+Docker Runtime 以非 root 用户启动 Agent，并设置只读根文件系统、资源上限和工作区挂载。Agent 接入本实例的内部网络，入口代理将端口发布到宿主机 loopback。[运行时设计](../control_plane/DOCKER_RUNTIME.md)
 
-[代理配置](../../deploy/local/proxy.conf) 对文件和 SSE 关闭响应缓冲，文件上传还关闭请求缓冲并设 2 个文件连接额度。代理 body 上限为 11 MiB，读写超时为 40 秒，Agent 仍执行自身的请求和文件限制。入口代理对自身生成的项目错误使用相同的 JSON 结构。HTTP 解析阶段的错误可能由 Nginx 直接响应。
+[入口代理模板](../../ingress_proxy/proxy.conf.template) 对文件和 SSE 关闭响应缓冲，文件上传还关闭请求缓冲并设 2 个文件连接额度。代理 body 上限为 11 MiB，读写超时为 40 秒，Agent 仍执行自身的请求和文件限制。入口代理对自身生成的项目错误使用相同的 JSON 结构。HTTP 解析阶段的错误可能由 Nginx 直接响应。
 
-这些约束由容器部署施加。直接在宿主机运行 Agent 时，命令以宿主 Agent 用户权限执行。Agent 自身和固定 Compose 入口不做认证或 TLS，动态入口由代理验证实例 Token。宿主 Docker socket、凭证及任意宿主目录均须留在工作负载边界外。现有配置尚未经过完整威胁模型和隔离实验验证。workspace 没有磁盘配额。
+这些约束由容器部署施加。直接在宿主机运行 Agent 时，命令以宿主 Agent 用户权限执行。Agent 自身不做认证或 TLS，动态入口默认由代理验证实例 Token，显式关闭实例认证时代理允许匿名访问。宿主 Docker socket、凭证及任意宿主目录均须留在工作负载边界外。现有配置尚未经过完整威胁模型和隔离实验验证。workspace 没有磁盘配额。
 
 现有测试覆盖 argv 与标准流、cwd/env、timeout/取消与原进程组、独立输出上限、共享额度、后台任务状态/保留/关闭竞态、SSE 帧/flush/断开，以及文件路径/符号链接、大小、并发冲突和失败清理。测试源码位于 [command](../../sandbox_agent/command/) 与 [server](../../sandbox_agent/server/)。Linux syscall、进程组和文件特殊类型检查依赖 Linux 环境，不能假定 Windows 原生环境支持。实际验证结果以 [开发进度](../PROJECT_PROGRESS.md) 的对应记录为准。
 

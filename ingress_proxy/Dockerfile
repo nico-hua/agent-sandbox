@@ -1,6 +1,7 @@
 FROM nginx:alpine
 
 LABEL io.agent-sandbox.proxy-auth-version="1" \
+      io.agent-sandbox.proxy-auth-disabled-version="1" \
       io.agent-sandbox.proxy-services-version="1"
 COPY proxy.conf.template /etc/nginx/proxy.conf.template
 COPY --chmod=0555 proxy-entrypoint.sh /usr/local/bin/proxy-entrypoint

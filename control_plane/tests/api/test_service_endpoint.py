@@ -196,3 +196,39 @@ async def test_creation_rejects_old_auth_only_image_before_resource_mutation():
     with pytest.raises(SandboxImageUnavailable):
         await DockerRuntime(lambda: client).create(make_spec())
     assert not client.networks.create_calls
+
+
+@pytest.mark.anyio
+async def test_both_entry_modes_survive_control_plane_reconfiguration(tmp_path, monkeypatch):
+    """Both endpoint APIs keep the creation mode and credential of each original instance."""
+    from control_plane.services import sandbox_creation
+    from control_plane.storage.sqlite.sqlite_store import SQLiteLifecycleStore
+
+    store, runtime = SQLiteLifecycleStore(tmp_path / "modes.sqlite3"), ServicesRuntime()
+    await store.initialize()
+    protected = await SandboxService(runtime, store).create()
+
+    def forbidden(size):
+        """Fail if a credential is generated for the disabled instance or during lookup."""
+        pytest.fail("unexpected credential generation")
+
+    monkeypatch.setattr(sandbox_creation.secrets, "token_urlsafe", forbidden)
+    app = create_test_app(runtime, store=store, instance_auth_enabled=False, auth_enabled=True, api_key=ADMIN)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        headers = {"Authorization": "Bearer " + ADMIN}
+        assert (await client.post("/v1/sandboxes", headers=headers, json={"instance_auth_enabled": True})).status_code == 400
+        disabled = success_data(await client.post("/v1/sandboxes", headers=headers))["sandbox_id"]
+        assert runtime.specs[-1].access_token is None
+        assert await store.get_credential(disabled, runtime.specs[-1].transaction_id) is None
+        for sandbox_id, enabled, token in [(disabled, False, None), (protected.sandbox_id, True, runtime.specs[0].access_token)]:
+            for suffix in ("/endpoint", "/services/3000/endpoint"):
+                path = f"/v1/sandboxes/{sandbox_id}{suffix}"
+                assert (await client.get(path)).status_code == 401
+                response = await client.get(path, headers=headers)
+                assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+                data = success_data(response)
+                assert data["auth_required"] is enabled and data["access_token"] == token
+    reopened = SandboxService(runtime, SQLiteLifecycleStore(store.database_path))
+    endpoint = await reopened.get_service_endpoint(disabled, 65535)
+    assert endpoint.url == "http://127.0.0.1:49153/services/65535/"
+    assert endpoint.auth_required is False and endpoint.access_token is None

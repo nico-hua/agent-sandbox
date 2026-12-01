@@ -6,6 +6,7 @@ from typing import Any, Literal
 
 from docker.errors import NotFound
 
+from control_plane.domain.endpoint import AUTH_DISABLED_VERSION
 from control_plane.domain.errors import (
     DockerUnavailable,
     SandboxDeleteConflict,
@@ -71,14 +72,15 @@ def _pause_preflight(
     if set(resources) != required:
         raise SandboxQueryFailed()
     main = next(record for record in records if record.kind == "container")
+    version, _ = _endpoint_auth_facts(client, records, resources["proxy"])
     spec = SandboxSpec(
         sandbox_id=sandbox_id, container_name=f"agent-sandbox-{sandbox_id}",
         network_name=f"agent-sandbox-{sandbox_id}-internal",
         volume_name=f"agent-sandbox-{sandbox_id}-workspace",
         transaction_id=main.labels["io.agent-sandbox.transaction-id"],
         network=configuration,
+        instance_auth_enabled=version != AUTH_DISABLED_VERSION,
     )
-    _endpoint_auth_facts(client, records, resources["proxy"])
     _verify_entry_networks(
         client, resources["container"], resources["proxy"], spec,
         expected_network_ids={

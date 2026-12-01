@@ -14,11 +14,11 @@ docker build --build-arg RUNTIME_BASE_IMAGE=python:3.12.15-alpine3.23 \
   -t agent-sandbox-python:dev ./sandbox_agent
 docker build --build-arg RUNTIME_BASE_IMAGE=node:24.22.0-alpine3.23 \
   -t agent-sandbox-node:dev ./sandbox_agent
-docker build -t agent-sandbox-proxy:dev -f deploy/local/Dockerfile.proxy deploy/local
+docker build -t agent-sandbox-proxy:dev ./ingress_proxy
 docker build -t agent-sandbox-egress:dev ./egress_proxy
 ```
 
-basic 使用 Dockerfile 内的 Alpine 3.22。Python 和 Node 镜像复用同一个 Go Agent，包含相应解释器和包管理器。Alpine 使用 musl，依赖原生扩展的包需要单独验证兼容性。固定 Compose 是独立开发链路，可通过 [本地脚本](../../deploy/local/run-local.sh) 启动。
+basic 使用 Dockerfile 内的 Alpine 3.22。Python 和 Node 镜像复用同一个 Go Agent，包含相应解释器和包管理器。Alpine 使用 musl，依赖原生扩展的包需要单独验证兼容性。
 
 <a id="custom-environments"></a>
 
@@ -45,6 +45,10 @@ uv run --locked uvicorn control_plane.app:app --app-dir .. --host 127.0.0.1 --po
 
 应用从固定的 `control_plane/.env` 读取配置。缺项或空值使用默认值。`AGENT_SANDBOX_RUNTIME` 默认 `docker`，其他值会阻止启动。`AGENT_SANDBOX_DATABASE_PATH` 可指定数据库，相对路径以 `control_plane/` 为基准。认证、超时、回收、恢复、容量和镜像映射的格式见 [环境文件模板](../../control_plane/.env.example)。
 
+### 配置新实例的入口认证
+
+`AGENT_SANDBOX_INSTANCE_AUTH_ENABLED` 默认 `true`，独立于控制面管理员认证。要在可信本机使用匿名入口，先按上文构建新版 `agent-sandbox-proxy:dev`，在 `control_plane/.env` 将该项设为 `false`，重启控制面后创建实例。查询新实例的 `/endpoint` 应看到 `auth_required: false` 和 `access_token: null`，后续请求选择“无认证”。恢复为 `true` 并重启后，新实例再次使用 Token。两个方向的切换都只影响新建实例。代理镜像缺少匿名模式能力时创建会失败。
+
 ## 切换 HTTP 响应协议
 
 控制面和 Agent 的 JSON 响应统一为整数 `code`、`message`、`data`。旧客户端应改为检查 HTTP 状态，从 `data` 解包结果，并用 200 与 `data: null` 确认无返回值的成功。后台提交和取消同样返回 200，实际任务进度由任务 ID 和快照状态表达。旧 `error.code` 调整为状态分类，只有约定的实例就绪暂态错误携带 `data.reason`。详见 [控制面 API](API.md#响应协议迁移) 与 [SDK 错误兼容](../sdk/python.md#错误重试与取消)。
@@ -52,7 +56,8 @@ uv run --locked uvicorn control_plane.app:app --app-dir .. --host 127.0.0.1 --po
 1. 先构建所用的 basic、Python、Node 和自定义 Agent 镜像，以及 `agent-sandbox-proxy:dev`。每个自定义镜像都应包含本版 Agent。按上文命令更新预制镜像，随后部署新控制面与 SDK。
 2. 已有动态实例继续运行启动时固定的镜像 ID。旧 Agent 仍发送裸 JSON，旧入口仍发送旧的代理错误格式。升级后的主动就绪检查会拒绝旧 Agent 健康响应。对旧实例先用匹配旧协议的客户端备份所需文件，随后用新镜像创建实例并重新获取 endpoint 和 Token。控制面的查询、续期、暂停、恢复和删除使用升级后的管理协议。
 3. 独立工作区要求原不可变镜像 ID。跨 Agent 镜像版本时，从旧实例导出所需文件，给新镜像创建新的工作区并恢复文件。旧工作区的身份和现有文件可继续按原归属管理。
-4. 固定 Compose 的本地链路需重新构建 Agent 并重建容器，使 Nginx 载入更新的 `proxy.conf`。固定命名卷可继续保留文件。SSE 已开始的事件、文件下载的字节格式、用户应用响应及 Egress HTTP/CONNECT 代理协议保持各自的原有格式。
+
+SSE 已开始的事件、文件下载的字节格式、用户应用响应及 Egress HTTP/CONNECT 代理协议保持各自的原有格式。
 
 ## 数据库初始化
 
@@ -112,4 +117,4 @@ SDK 端到端验证需要 `SDK_TEST_CONTROL_URL` 与 `SDK_TEST_API_KEY`。测试
 
 ## 受控 HTTP 服务入口
 
-应用进程监听容器内 `0.0.0.0` 的许可端口（1024–65535，排除 8080）。通过管理 API 获取 `/v1/sandboxes/{id}/services/{port}/endpoint` 和实例 Token，再请求返回的带前缀 URL。入口使用 Docker DNS 解析同实例的 `sandbox` 地址，在转发前移除认证和转发相关请求头。若应用无响应，先用实例入口的 Agent 命令确认进程仍在运行、监听地址及实际端口。路径前缀、静态资源、重定向与 Cookie 由应用适配。更多错误和请求示例见 [服务入口 API](API.md#查询受控-http-服务入口)。
+应用进程监听容器内 `0.0.0.0` 的许可端口（1024–65535，排除 8080）。通过管理 API 获取 `/v1/sandboxes/{id}/services/{port}/endpoint`，再按响应的认证方式请求带前缀的 URL。入口使用 Docker DNS 解析同实例的 `sandbox` 地址，在转发前移除认证和转发相关请求头。若应用无响应，先用实例入口的 Agent 命令确认进程仍在运行、监听地址及实际端口。路径前缀、静态资源、重定向与 Cookie 由应用适配。更多错误和请求示例见 [服务入口 API](API.md#查询受控-http-服务入口)。

@@ -33,6 +33,9 @@ ENDPOINT_AUTH_LABEL = "io.agent-sandbox.endpoint-auth-version"
 PROXY_AUTH_IMAGE_LABEL = "io.agent-sandbox.proxy-auth-version"
 
 
+PROXY_AUTH_DISABLED_IMAGE_LABEL = "io.agent-sandbox.proxy-auth-disabled-version"
+
+
 PROXY_SERVICES_IMAGE_LABEL = "io.agent-sandbox.proxy-services-version"
 
 

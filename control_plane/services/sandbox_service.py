@@ -101,12 +101,16 @@ class SandboxService:
         max_concurrent_creates: int = DEFAULT_MAX_CONCURRENT_CREATES,
         max_instances: int = DEFAULT_MAX_INSTANCES,
         environment_names: Collection[str] | None = None,
+        instance_auth_enabled: bool = True,
     ) -> None:
         """Validate per-Service admission and store lazy lifecycle dependencies and factories."""
         if type(max_concurrent_creates) is not int or not 1 <= max_concurrent_creates <= 16:
             raise ValueError("max_concurrent_creates must be an integer between 1 and 16")
         if type(max_instances) is not int or not 1 <= max_instances <= 1024:
             raise ValueError("max_instances must be an integer between 1 and 1024")
+        if type(instance_auth_enabled) is not bool:
+            raise ValueError("instance_auth_enabled must be a boolean")
+        self._instance_auth_enabled = instance_auth_enabled
         names = BUILTIN_ENVIRONMENTS if environment_names is None else environment_names
         if (
             not isinstance(names, Collection) or isinstance(names, (str, bytes))
@@ -179,7 +183,10 @@ class SandboxService:
 
     async def _create_admitted(self, options: SandboxCreateOptions) -> SandboxCreateResult:
         """Keep any independent workspace mount guarded through creation and compensation."""
-        spec = build_spec(options, self._now(), self._id_factory, self._transaction_id_factory)
+        spec = build_spec(
+            options, self._now(), self._id_factory, self._transaction_id_factory,
+            instance_auth_enabled=self._instance_auth_enabled,
+        )
         if options.workspace_id is None:
             return await self._creation.run(spec, workspace_id=None)
         # Deletion must not free a still-in-flight independent workspace mount.
@@ -428,7 +435,7 @@ class SandboxService:
         return await self._maintenance.inspect_pending_once(limit)
 
     async def get_endpoint(self, sandbox_id: str) -> SandboxEndpoint:
-        """Deliver the verified authenticated Agent entry."""
+        """Deliver the verified Agent entry in its original authentication mode."""
         return await self._endpoint_access.get_endpoint(sandbox_id)
 
     async def get_service_endpoint(self, sandbox_id: str, port: int) -> SandboxServiceEndpoint:

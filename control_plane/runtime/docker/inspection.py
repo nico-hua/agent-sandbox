@@ -8,7 +8,7 @@ from typing import Any, Literal
 from docker.errors import DockerException, NotFound
 from requests import exceptions as requests_exceptions
 
-from control_plane.domain.endpoint import SandboxEndpoint
+from control_plane.domain.endpoint import AUTH_DISABLED_VERSION, SandboxEndpoint
 from control_plane.domain.errors import (
     DockerUnavailable,
     SandboxDeleteConflict,
@@ -36,6 +36,7 @@ from control_plane.runtime.docker.endpoint import (
     _verify_entry_networks,
 )
 from control_plane.runtime.docker.resources import (
+    ENDPOINT_AUTH_LABEL,
     _lifecycle_times,
     _ResourceRecord,
     discover_sandbox_resources,
@@ -172,6 +173,8 @@ def get_endpoint_sync(
             or state.get("Health", {}).get("Status") != "healthy"
         ):
             raise SandboxEndpointUnavailable()
+        _, records = _query_network_inventory(client, sandbox_id, sandbox_labels, sandbox.id)
+        version, digest = _endpoint_auth_facts(client, records, proxy)
         # Reconstruct expected names and labels without creating or adopting resources.
         spec = SandboxSpec(
             sandbox_id=sandbox_id,
@@ -179,15 +182,18 @@ def get_endpoint_sync(
             network_name=f"agent-sandbox-{sandbox_id}-internal",
             volume_name=f"agent-sandbox-{sandbox_id}-workspace",
             transaction_id=transaction_id,
+            instance_auth_enabled=version != AUTH_DISABLED_VERSION,
         )
-        _, records = _query_network_inventory(client, sandbox_id, sandbox_labels, sandbox.id)
-        _verify_entry_networks(client, sandbox, proxy, spec)
-        version, digest = _endpoint_auth_facts(client, records, proxy)
+        _verify_entry_networks(
+            client, sandbox, proxy, spec,
+            expected_network_ids={record.kind: record.resource_id for record in records
+                                  if record.kind in {"network", "ingress"}},
+        )
         created_at, _ = _lifecycle_times(sandbox_labels)
         if version is not None and (created_at is None or _lifecycle_times(proxy_labels)[0] != created_at):
             raise SandboxEndpointUnavailable()
         result = SandboxEndpoint(
-            sandbox_id, _published_loopback_url(proxy), auth_required=version is not None,
+            sandbox_id, _published_loopback_url(proxy), auth_required=version == "1",
             transaction_id=transaction_id if version is not None else None,
             created_at=created_at if version is not None else None,
             credential_digest=digest, auth_version=version,
@@ -266,6 +272,8 @@ def get_sandbox_sync(
             configuration, records = _query_network_inventory(
                 client, sandbox_id, labels, container_id,
             )
+            proxy_record = next((record for record in records if record.kind == "proxy"), None)
+            _endpoint_auth_facts(client, records, client.containers.get(proxy_record.resource_id) if proxy_record else None)
             if configuration.allow_domains:
                 egress_status = _egress_observation(client, sandbox_id, records, configuration)
                 if egress_status is not None and (
@@ -300,11 +308,11 @@ def _query_network_inventory(
         main = next((record for record in records if record.kind == "container"), None)
         if main is None:
             raise SandboxNotFound()
-        if main.resource_id != main_id or network_configuration(main.observed_labels or {}) != initial:
+        observed = main.observed_labels or {}
+        if (main.resource_id != main_id or network_configuration(observed) != initial
+            or observed.get(ENDPOINT_AUTH_LABEL) != main_labels.get(ENDPOINT_AUTH_LABEL)):
             raise SandboxQueryFailed()
         configuration = inventory_network_configuration(records)
-        proxy_record = next((record for record in records if record.kind == "proxy"), None)
-        _endpoint_auth_facts(client, records, client.containers.get(proxy_record.resource_id) if proxy_record else None)
         return configuration, records
     except (SandboxDeleteConflict, WorkspaceError) as error:
         raise SandboxQueryFailed() from error

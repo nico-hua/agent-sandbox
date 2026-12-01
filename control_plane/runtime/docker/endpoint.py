@@ -6,12 +6,14 @@ from typing import Any
 
 from docker.errors import NotFound
 
+from control_plane.domain.endpoint import AUTH_DISABLED_VERSION
 from control_plane.domain.errors import SandboxEndpointUnavailable, SandboxNotFound
 from control_plane.domain.sandbox import ResourceKind, SandboxSpec
 from control_plane.runtime.docker.client import DockerClient
 from control_plane.runtime.docker.resources import (
     ENDPOINT_AUTH_LABEL,
     ENDPOINT_SERVICES_LABEL,
+    PROXY_AUTH_DISABLED_IMAGE_LABEL,
     PROXY_AUTH_IMAGE_LABEL,
     PROXY_SERVICES_IMAGE_LABEL,
     _lifecycle_times,
@@ -110,43 +112,58 @@ def _endpoint_auth_facts(
     """Validate survivor markers and hash the credential from verified current proxy config."""
     markers = [(record.observed_labels or {}).get(ENDPOINT_AUTH_LABEL)
                for record in records if not record.external]
-    if not markers or all(value is None for value in markers):
-        if proxy is not None:
-            environment = proxy.attrs.get("Config", {}).get("Env", []) or []
-            if any(isinstance(value, str) and value.startswith(("SANDBOX_ACCESS_TOKEN=", "SANDBOX_PROXY_AUTH_VERSION=")) for value in environment):
-                raise SandboxEndpointUnavailable()
-            image_id = proxy.attrs.get("Image")
-            if image_id is not None:
-                image = client.images.get(image_id)
-                if (image.attrs.get("Config", {}).get("Labels") or {}).get(PROXY_AUTH_IMAGE_LABEL) is not None:
-                    raise SandboxEndpointUnavailable()
-        return None, None
-    if any(value != "1" for value in markers):
+    version = markers[0] if markers else None
+    if version not in (None, "1", AUTH_DISABLED_VERSION) or any(value != version for value in markers):
         raise SandboxEndpointUnavailable()
-    main = next((record for record in records if record.kind == "container"), None)
-    if main is not None and proxy is not None:
-        created_at, _ = _lifecycle_times(main.observed_labels or {})
-        proxy_created_at, _ = _lifecycle_times(resource_labels(proxy, "proxy"))
-        if created_at is None or proxy_created_at != created_at:
-            raise SandboxEndpointUnavailable()
     if proxy is None:
-        return "1", None
+        return version, None
+
+    record = next((item for item in records if item.kind == "proxy"), None)
+    labels = resource_labels(proxy, "proxy")
+    if (
+        record is None or record.resource_id != proxy.id
+        or not labels_match(labels, record.labels)
+        or labels.get(ENDPOINT_AUTH_LABEL) != version
+    ):
+        raise SandboxEndpointUnavailable()
+    main = next((item for item in records if item.kind == "container"), None)
+    if version is not None and main is not None:
+        created_at, _ = _lifecycle_times(main.observed_labels or {})
+        if created_at is None or _lifecycle_times(labels)[0] != created_at:
+            raise SandboxEndpointUnavailable()
+
     environment = proxy.attrs.get("Config", {}).get("Env")
+    if version is None and environment is None:
+        environment = []
     if not isinstance(environment, list):
         raise SandboxEndpointUnavailable()
     tokens = [value.partition("=")[2] for value in environment
               if isinstance(value, str) and value.startswith("SANDBOX_ACCESS_TOKEN=")]
     versions = [value.partition("=")[2] for value in environment
                 if isinstance(value, str) and value.startswith("SANDBOX_PROXY_AUTH_VERSION=")]
-    if len(tokens) != 1 or re.fullmatch(r"[A-Za-z0-9_-]{43}", tokens[0]) is None or versions != ["1"]:
-        raise SandboxEndpointUnavailable()
+    capabilities = {}
     image_id = proxy.attrs.get("Image")
-    if not isinstance(image_id, str) or not image_id:
+    if image_id is not None:
+        if not isinstance(image_id, str) or not image_id:
+            raise SandboxEndpointUnavailable()
+        image = client.images.get(image_id)
+        if image.id != image_id:
+            raise SandboxEndpointUnavailable()
+        capabilities = image.attrs.get("Config", {}).get("Labels") or {}
+
+    if version is None:
+        if tokens or versions or PROXY_AUTH_IMAGE_LABEL in capabilities or PROXY_AUTH_DISABLED_IMAGE_LABEL in capabilities:
+            raise SandboxEndpointUnavailable()
+        return None, None
+    if versions != [version] or capabilities.get(PROXY_AUTH_IMAGE_LABEL) != "1":
         raise SandboxEndpointUnavailable()
-    image = client.images.get(image_id)
-    if image.id != image_id or (image.attrs.get("Config", {}).get("Labels") or {}).get(PROXY_AUTH_IMAGE_LABEL) != "1":
+    if version == AUTH_DISABLED_VERSION:
+        if tokens or capabilities.get(PROXY_AUTH_DISABLED_IMAGE_LABEL) != "1":
+            raise SandboxEndpointUnavailable()
+        return version, None
+    if len(tokens) != 1 or re.fullmatch(r"[A-Za-z0-9_-]{43}", tokens[0]) is None:
         raise SandboxEndpointUnavailable()
-    return "1", hashlib.sha256(tokens[0].encode("ascii")).hexdigest()
+    return version, hashlib.sha256(tokens[0].encode("ascii")).hexdigest()
 
 
 def _endpoint_services_version(client: DockerClient, records: tuple[_ResourceRecord, ...], proxy: Any) -> str | None:

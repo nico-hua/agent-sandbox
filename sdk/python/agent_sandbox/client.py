@@ -237,7 +237,8 @@ class SandboxClient:
                     or _origin(url) != _origin(connection.url)
                     or not url.startswith(connection.url + "/")):
                 raise ValueError("data-plane request requires its endpoint connection")
-            headers["Authorization"] = "Bearer " + connection.access_token
+            if connection.access_token is not None:
+                headers["Authorization"] = "Bearer " + connection.access_token
         options = {} if payload is _UNSET else {"json": payload}
         try:
             with self._http.stream(
@@ -379,13 +380,13 @@ class Sandbox:
         return self.get_connection().url
 
     def get_connection(self) -> EndpointConnection:
-        """Read current instance credentials without caching or accepting anonymous endpoints."""
+        """Read the current instance endpoint and its explicit auth mode for one operation."""
         return _parse_result(EndpointConnection, self._request(
             "GET", "/endpoint",
         ), sandbox_id=self.sandbox_id)
 
     def get_service_connection(self, port: int) -> ServiceConnection:
-        """Discover one authenticated application prefix without contacting the application."""
+        """Discover the application prefix and its auth mode without contacting the application."""
         if type(port) is not int or not 1024 <= port <= 65535 or port == 8080:
             raise ValueError("expected a service port from 1024 through 65535 excluding 8080")
         payload = self._request("GET", f"/services/{port}/endpoint")

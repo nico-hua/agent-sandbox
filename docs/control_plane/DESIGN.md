@@ -6,7 +6,7 @@
 
 `control_plane/` 是运行在 WSL 宿主侧的独立 Python/FastAPI 进程，与容器中的 Go Agent 分离。当前提供 Docker 生命周期与就绪探测、受约束规格及可选精确域名出口创建、状态和动态入口查询、受控 HTTP 服务入口交付、实例主动就绪检查、显式续期、手动删除及到期自动回收。命令、文件和 SSE 由 [Sandbox Agent API](../sandbox_agent/API.md) 提供；Control 只核验并交付入口，不转发这些调用或应用 HTTP 数据。
 
-Control 不接管现有 Compose Agent、`agent-sandbox-internal` 网络或 `agent-sandbox-workspace` volume。当前运行前提是单进程、单 worker，SQLite 控制面通过系统文件锁限制同一数据库只能运行一个应用实例。单管理员 Bearer 认证可在 `.env` 中启用。控制面没有多租户授权、审计、公开回收或 pending 恢复 API、自动续期客户端、整机资源预算或容量准入保证。完整 pending 实例可受控确认，默认关闭启动恢复。它是本机开发控制面，不能据此宣称具有完整平台能力或已经验证的安全隔离能力。
+Control 仅管理带有完整归属标记的实例资源。当前运行前提是单进程、单 worker，SQLite 控制面通过系统文件锁限制同一数据库只能运行一个应用实例。单管理员 Bearer 认证可在 `.env` 中启用。控制面没有多租户授权、审计、公开回收或 pending 恢复 API、自动续期客户端、整机资源预算或容量准入保证。完整 pending 实例可受控确认，默认关闭启动恢复。它是本机开发控制面，不能据此宣称具有完整平台能力或已经验证的安全隔离能力。
 
 ## 进程与信任边界
 
@@ -24,7 +24,7 @@ Control 不接管现有 Compose Agent、`agent-sandbox-internal` 网络或 `agen
 
 默认测试隔离开发用 `.env`。认证测试显式启用认证，并覆盖缺失及无效 key 的场景。
 
-管理员 key 只用于控制面；新动态入口另用每实例随机 Token。SDK 显式区分请求角色，即使同源也不向 Agent 发送管理员 key。主动健康探测使用匿名精确 GET /healthz。当前仍限可信本机，没有多租户授权、轮换、TLS 或审计，也不保护容器内部 Agent 访问。
+管理员 key 只用于控制面；新动态入口默认使用每实例随机 Token。SDK 显式区分请求角色，即使同源也不向 Agent 发送管理员 key。主动健康探测使用匿名精确 GET /healthz。当前仍限可信本机，没有多租户授权、轮换、TLS 或审计，也不保护容器内部 Agent 访问。
 
 ## 分层与装配
 
@@ -32,7 +32,7 @@ Control 不接管现有 Compose Agent、`agent-sandbox-internal` 网络或 `agen
 
 HTTP 层负责请求解析、认证、响应和错误映射，通过 `SandboxService` 进入业务流程。服务依赖 Runtime 和 Store 契约，具体实现由应用装配。领域模型依赖标准库和同层模块。配置独立读取与校验，由应用传给服务和适配器。完整文件映射见 [目录与职责](../REPOSITORY_LAYOUT.md)。
 
-`SandboxService` 持有创建准入和每实例操作锁，编排暂停、恢复、续期和删除。`SandboxCreation` 预写原事务的 pending 记录、入口凭据和可选工作区占用，再创建 Docker 资源并确认 active。创建失败后依资源状态选择补偿或保留恢复依据，准入在收尾完成后释放。绑定独立工作区时，从绑定核验到补偿都由同一实例锁保护。手动删除、回收及创建补偿共用原事务与版本的元数据守卫。
+`SandboxService` 持有创建准入和每实例操作锁，编排暂停、恢复、续期和删除。`SandboxCreation` 预写原事务的 pending 记录、受保护实例的入口凭据和可选工作区占用，再创建 Docker 资源并确认 active。创建失败后依资源状态选择补偿或保留恢复依据，准入在收尾完成后释放。绑定独立工作区时，从绑定核验到补偿都由同一实例锁保护。手动删除、回收及创建补偿共用原事务与版本的元数据守卫。
 
 `SandboxQueries` 核对运行时观察与 SQLite 元数据的身份，并合并期限或探测 Agent 就绪。`EndpointAccess` 在核验原事务和代理凭据摘要后交付入口。`WorkspaceService` 编排独立卷操作，SQLite Store 在同一连接和事务内更新实例、凭据及占用。`SandboxMaintenance` 调度回收与启动时受控 pending 恢复，过期删除通过 `SandboxService` 的实例锁和认领流程执行。启动恢复在接收请求前运行，通过原版本 CAS 确认 pending。
 
@@ -94,7 +94,7 @@ proxy 通过 `port_bindings={8080: ("127.0.0.1", None)}` 请求 Docker 分配动
 
 领域模型使用整数 `cpu_millis` 和 `memory_mib`，仅在 Docker 后端映射为 `nano_cpus = cpu_millis × 1_000_000` 及 `mem_limit = memswap_limit = memory_mib × 1024 × 1024` 字节。默认实际限制保持 1 CPU、256 MiB、无额外 swap。资源上限不表示预留或全局容量保证；不提供整机预算、容量准入或运行中资源调整。SQLite 不新增资源字段，查询响应不返回资源配置。
 
-[Agent Dockerfile](../../sandbox_agent/Dockerfile) 仅从 `sandbox_agent/` 构建上下文复制 Go 服务，使用非 root 用户和镜像 HEALTHCHECK。[Dockerfile.proxy](../../deploy/local/Dockerfile.proxy) 打包动态入口认证模板和启动脚本，以 nginx 用户在私有 tmpfs 生成受限配置；不修改只读根文件系统。固定 Compose 继续直接挂载原 [proxy.conf](../../deploy/local/proxy.conf)，不会获得本轮认证。健康检查通过精确匿名 GET /healthz 访问内部 Agent。
+[Agent Dockerfile](../../sandbox_agent/Dockerfile) 仅从 `sandbox_agent/` 构建上下文复制 Go 服务，使用非 root 用户和镜像 HEALTHCHECK。[入口代理 Dockerfile](../../ingress_proxy/Dockerfile) 打包动态入口认证模板和启动脚本，以 nginx 用户在私有 tmpfs 生成受限配置；不修改只读根文件系统。健康检查通过精确匿名 GET /healthz 访问内部 Agent。
 
 维护者通过 `RUNTIME_BASE_IMAGE` 构建三个独立镜像，默认 basic 使用 Alpine 3.22，Python 与 Node 使用固定版本的 Alpine 3.23 语言基础镜像；共用同一 Agent 构建和运行配置，覆盖继承的 ENTRYPOINT/CMD。此参数不能从 API 传入。标准库、内置模块及自带 pip/npm 经过现有执行接口使用，不在启动时联网安装包；Alpine/musl 不保证任意 glibc 二进制或第三方依赖兼容。HTTP 任意镜像和动态 Agent 注入仍为后续方向，具体构建版本见[预制镜像说明](RUNBOOK.md#preset-images)。
 
@@ -103,10 +103,6 @@ proxy 通过 `port_bindings={8080: ("127.0.0.1", None)}` 请求 Docker 分配动
 自定义镜像属于可信运维输入：须预装可执行 `/usr/local/bin/agent`、`sandbox` 用户、可用 `/workspace`、8080 `/healthz` 服务及 wget，不得声明 `/workspace` 之外的 VOLUME。Runtime 为所有主容器显式设置 Entrypoint `["/usr/local/bin/agent"]`、Cmd `["-listen", "0.0.0.0:8080"]`，继续固定用户、工作目录、挂载和安全上限，并显式设置 wget 健康检查，覆盖镜像原业务启动与健康配置。注册并不校验镜像内全部文件、依赖或威胁模型；动态复制 Agent、启动安装包以及任意基础镜像兼容性均未实现。示例从既有 Agent 镜像派生并仅复制标记文件，见 [自定义环境](RUNBOOK.md#custom-environments)。
 
 代理上游固定为 `sandbox:8080`，请求不能指定上游。`/v1/files` 关闭请求与响应缓冲，并将代理并发连接限制为 2；代理容量拒绝返回固定的 429 JSON。`/v1/commands:stream` 关闭响应缓冲，保留实时 SSE；代理读写超时为 40 秒，请求体上限为 11 MiB，临时目录和 PID 文件位于 `/tmp`。Agent 自身的命令、文件限制和协议见 [Agent API](../sandbox_agent/API.md)。
-
-### 与固定 Compose 开发链路的关系
-
-[compose.yml](../../deploy/local/compose.yml) 是已有的固定开发链路：入口为 `127.0.0.1:18081`，使用固定容器名、外部 internal 网络与外部 workspace，proxy 从 `nginx:alpine` 运行并只读挂载配置。动态 Runtime 使用独立五资源或六资源、打包的代理镜像和动态端口；不接管或重建这些固定开发资源。Compose proxy 未设置与 Runtime 相同的 `memswap_limit`，不能将上表直接当作 Compose 配置清单。开发脚本从自身位置定位 Compose 文件，不依赖调用者当前目录。
 
 <a id="network-policy"></a>
 
@@ -171,7 +167,7 @@ pending（version 0） → active → deleting → 移除记录
 ### 创建与确认
 
 1. HTTP 层按实际字节有界读取最多 4 KiB，允许空请求或受约束 JSON；检查结构和字段，交由不可变 `SandboxCreateOptions`、`SandboxResources`、`SandboxNetwork` 严格校验数值和域名策略。Service 的无参数 `create()` 保持默认配置，接受选项时再次校验，并确认环境名在本 Service 的不可变注册集合中，然后非阻塞申请创建额度。满额抛出 `SandboxCreateCapacityExceeded`，HTTP 返回固定 429 `sandbox_create_capacity_exceeded`；只有准入成功后才生成身份、采样初始时间。
-2. Service 用 `secrets.token_urlsafe(32)` 生成独立 Token；Store 在 `BEGIN IMMEDIATE` 内检查全部生命周期记录数量，再与 `pending`、版本 0 的记录及可选工作区占用原子写入。达到 `max_instances` 时不写入任何一项，Service 返回独立的实例总量 429。插入失败或 ID 冲突不调用 Runtime，也不创建 Docker 资源。
+2. Service 按创建策略为受保护实例用 `secrets.token_urlsafe(32)` 生成独立 Token；Store 在 `BEGIN IMMEDIATE` 内检查全部生命周期记录数量，再与 `pending`、版本 0 的记录及可选工作区占用原子写入。达到 `max_instances` 时不写入任何一项，Service 返回独立的实例总量 429。插入失败或 ID 冲突不调用 Runtime，也不创建 Docker 资源。
 3. Service 将环境名、资源值与网络策略放入现有 `SandboxSpec`，Runtime.create(spec) 契约不变。Docker 后端维护内置与可信装配追加环境的不可变镜像映射，预检所选主镜像、固定入口镜像，仅非空策略时额外预检固定出口镜像；不 pull/build/fallback。主镜像和出口镜像预检后按本轮 ID 创建，避免标签变化。主容器转换 CPU 和内存参数，默认创建五项资源，启用策略时增加专属出口容器并注入固定代理变量；不允许覆盖任意镜像、代理额度、实际 Docker 网络、挂载、权限或其他安全配置。
 4. Runtime 成功后，Service 按原事务 ID 和版本原子激活记录。只有激活也成功才返回 HTTP 200 与 `started`；这不等待 Agent 或 proxy 健康检查。
 5. Runtime 明确证明未修改资源或已完成失败回滚时，Service 按原事务 ID 和版本补偿预写记录。有残留或结果未知时保留记录和 sandbox ID，不报告成功。
@@ -266,27 +262,29 @@ endpoint 查询由 Service 合并 Runtime 入口事实与 SQLite 的同实例／
 
 ### 实例执行入口凭据
 
+控制面从 `.env` 读取 `AGENT_SANDBOX_INSTANCE_AUTH_ENABLED`，默认开启，只控制后续创建的实例。关闭时显式标记原事务的 Docker 资源和代理启动模式，不生成或保存 Token。入口交付和 pending 恢复按原身份、代理镜像能力、实际启动配置与 SQLite 凭据核验两种模式。缺少凭据本身不能证明入口是匿名的。原 v7 数据库继续使用。
+
 `endpoint_credentials` 独立表保存 sandbox ID、事务 ID 和随机 Access Token，与 pending 和可选工作区占用原子提交。CAS 删除生命周期记录时，同一事务级联删除凭据；创建／补偿／删除结果不明时沿现有规则保留恢复依据。普通记录、模型 repr、日志和诊断不含明文。
 
 数据库含本地明文秘密，不是加密存储。新库限制为宿主用户可读写（Unix 0600，新目录 0700）；备份也需同等保护，不提交版本库。可信宿主／Docker 管理员仍可读取代理配置，Token 不进入主容器、出口容器、workspace 或 Docker labels。
 
-动态入口使用独立 `agent-sandbox-proxy:dev` 镜像，并预检认证协议版本、固定实际镜像 ID。入口容器在私有 tmpfs 中以受限权限生成配置，只替换指定 Token 变量；缺失或非法配置拒绝启动。Nginx 以大小写敏感的有界规则匹配，不能声称常量时间比较。所有执行路径验证后清除认证头，只精确 GET /healthz 匿名。
+动态入口使用独立 `agent-sandbox-proxy:dev` 镜像，并预检认证协议版本、固定实际镜像 ID。入口容器在私有 tmpfs 中以受限权限生成配置，仅渲染已校验的认证配置；缺失或非法配置拒绝启动。Nginx 以大小写敏感的有界规则匹配，不能声称常量时间比较。两种模式都清除转发请求的认证头。在受保护模式下只有精确 GET /healthz 匿名。
 
-旧代理不被改造，默认拒绝旧 endpoint 交付并提示重建，原地址可能继续无认证可用；固定 Compose 行为保持原状。Token 不实现即时撤销、逐请求 TTL 检查或暂停联动，删除／回收生效前仍可能有效。这不等于资源级授权或完整隔离。
+旧代理不被改造，默认拒绝旧 endpoint 交付并提示重建，原地址可能继续无认证可用。Token 不实现即时撤销、逐请求 TTL 检查或暂停联动，删除／回收生效前仍可能有效。这不等于资源级授权或完整隔离。
 
 ### 受控 HTTP 服务入口
 
 新动态入口在选择上游前统一拒绝路径点段、重复分隔符、反斜杠、编码分隔符、编码点和双重编码等歧义原始路径，避免服务前缀经归一化消失后进入 Agent 兜底。query 不参与这项路径限制，原 Agent 文件参数继续按 query 编码。规范 Agent 路由保持不变。
 
-`GET /v1/sandboxes/{id}/services/{port}/endpoint` 沿 API → `SandboxService.get_service_endpoint()` → 原 `get_endpoint()`/Runtime/Store 读取链路，先校验真正整数端口 1024～65535 且排除 8080，再复用实例归属、事务、创建时间、loopback 发布、网络和凭据核验。HTTP 层校验规范十进制路径字段并设置 `Cache-Control: no-store`；Service 返回独立 `SandboxServiceEndpoint`，包含请求实例 ID、应用端口、固定服务 URL、`auth_required=true` 和隐藏 repr 的原实例 Token。不新增 Runtime 方法、数据库字段、应用探针或数据 HTTP 转发逻辑。
+`GET /v1/sandboxes/{id}/services/{port}/endpoint` 沿 API → `SandboxService.get_service_endpoint()` → 原 `get_endpoint()`/Runtime/Store 读取链路，先校验真正整数端口 1024～65535 且排除 8080，再复用实例归属、事务、创建时间、loopback 发布、网络和凭据核验。HTTP 层校验规范十进制路径字段并设置 `Cache-Control: no-store`；Service 返回独立 `SandboxServiceEndpoint`，包含请求实例 ID、应用端口、固定服务 URL、与原实例一致的 `auth_required` 和可空的 `access_token`。不新增 Runtime 方法、数据库字段、应用探针或数据 HTTP 转发逻辑。
 
 动态镜像继续使用 `agent-sandbox-proxy:dev`，预检同时要求 `io.agent-sandbox.proxy-auth-version=1` 与 `io.agent-sandbox.proxy-services-version=1`，固定本轮实际镜像 ID 创建。新实例自有资源写入 `io.agent-sandbox.endpoint-services-version=1`，独立复用卷不修改；入口恢复从存留自有角色和代理实际 Image ID 核验一致性。资源与镜像均缺少服务标记表示旧能力；仍支持原认证命令、文件接口，但新服务接口返回 409 `sandbox_service_unsupported`，固定提示 `proxy does not support service forwarding; recreate sandbox`。未知或矛盾能力标记不作为旧版本降级放行。能力标签不是删除授权，清理仍以精确资源 ID 和完整归属为准。
 
-调用方直接访问 `http://127.0.0.1:<入口端口>/services/<应用端口>/`，入口将原始 URI 的前缀剥离后转发固定 `sandbox:<port>`。端口只能来自规范受限路径，不能指定 host、协议、其他实例或任意代理目标；点段、编码路径分隔符、反斜杠、绝对形式与 Upgrade 被拒绝。所有服务路径包括应用 `/healthz` 均要求实例 Token。代理移除实例认证和 Forwarded 等平台控制头，忽略并隐藏上游 X-Accel 控制响应，禁用请求重试和重定向改写，限制每实例应用并发 8、请求体 10 MiB、请求头缓冲 32 KiB、建连 2 秒、上游读写空闲 30 秒、下行空闲 40 秒。完整方法、失败响应与传输限制见 [服务入口 API](API.md#查询受控-http-服务入口)。
+调用方直接访问 `http://127.0.0.1:<入口端口>/services/<应用端口>/`，入口将原始 URI 的前缀剥离后转发固定 `sandbox:<port>`。端口只能来自规范受限路径，不能指定 host、协议、其他实例或任意代理目标；点段、编码路径分隔符、反斜杠、绝对形式与 Upgrade 被拒绝。所有服务路径包括应用 `/healthz` 均沿用实例的认证模式。代理移除实例认证和 Forwarded 等平台控制头，忽略并隐藏上游 X-Accel 控制响应，禁用请求重试和重定向改写，限制每实例应用并发 8、请求体 10 MiB、请求头缓冲 32 KiB、建连 2 秒、上游读写空闲 30 秒、下行空闲 40 秒。完整方法、失败响应与传输限制见 [服务入口 API](API.md#查询受控-http-服务入口)。
 
 返回连接只证明原入口及能力核验通过，不证明应用正在监听或健康；实例 readyz 仍只检查 Agent。应用需监听容器内 `0.0.0.0` 并自行兼容公开路径前缀、重定向和 Cookie，普通 HTTP 转发不保证任意网页可用，也不提供 WebSocket 或原始 TCP。Token 仍能授权同实例 Agent 执行，不提供按端口授权；管理员 key 不发送到应用。Python SDK 以独立 `ServiceConnection` 交付凭据，不扩大 `EndpointConnection` 或新增应用请求封装。
 
-同步命令和前台 SSE 最长 30 秒。后台任务可显式设置最长 24 小时，其有效期仍受实例生命周期约束。应用受实例暂停、TTL 和删除约束，代理不逐请求查询 TTL，也不在暂停时瞬时撤销 Token。更新同名镜像只影响后续创建，不改固定 Compose、schema 或已有实例；需要新能力时显式重建，不能按新标签推断旧容器已更新。
+同步命令和前台 SSE 最长 30 秒。后台任务可显式设置最长 24 小时，其有效期仍受实例生命周期约束。应用受实例暂停、TTL 和删除约束，代理不逐请求查询 TTL，也不在暂停时瞬时撤销 Token。更新同名镜像只影响后续创建，不改 schema 或已有实例；需要新能力时显式重建，不能按新标签推断旧容器已更新。
 
 ### 实例主动就绪检查
 

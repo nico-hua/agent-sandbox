@@ -9,8 +9,7 @@ events {
 http {
     # Regex comparisons are case-sensitive, including the credential bytes.
     map $http_authorization $instance_authenticated {
-        default 0;
-        "~^(?i:Bearer) ${SANDBOX_ACCESS_TOKEN}$" 1;
+        ${PROXY_AUTH_RULES}
     }
     # request_uri retains the raw path and query; aliases are never anonymous.
     map "$request_method:$request_uri" $anonymous_health {

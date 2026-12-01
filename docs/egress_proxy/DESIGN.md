@@ -72,12 +72,12 @@ docker build -t agent-sandbox-egress:dev ./egress_proxy
 
 镜像 HEALTHCHECK 只访问 `http://127.0.0.1:18084/healthz`，BusyBox wget 显式使用 `-Y off` 禁用环境代理，不依赖公网。SIGTERM 直接传给代理进程，继续使用既有的有限关闭等待。
 
-[独立 smoke](../../deploy/local/smoke-egress.sh) 必须显式执行，宿主需要 Docker CLI、可连接的 daemon 和 Python 3；它不依赖当前目录、不纳入 Go 默认测试，也不调用现有 Compose。启动前检查 `agent-sandbox-egress:dev` 和已有 `agent-sandbox-python:dev`，按镜像 ID 固定本次选择，禁止隐式 pull/build，不重建 Agent 镜像。
+[独立 smoke](../../egress_proxy/tests/smoke-egress.sh) 必须显式执行，宿主需要 Docker CLI、可连接的 daemon 和 Python 3；脚本独立运行，Go 默认测试不会触发此验收。启动前检查 `agent-sandbox-egress:dev` 和已有 `agent-sandbox-python:dev`，按镜像 ID 固定本次选择，禁止隐式 pull/build，不重建 Agent 镜像。
 
 ```bash
-sh -n deploy/local/smoke-egress.sh
-python3 -m unittest discover -s deploy/local -p test_smoke_egress.py
-RUN_EGRESS_DOCKER_SMOKE=1 sh deploy/local/smoke-egress.sh
+sh -n egress_proxy/tests/smoke-egress.sh
+python3 -m unittest discover -s egress_proxy/tests -p test_smoke_egress.py
+RUN_EGRESS_DOCKER_SMOKE=1 sh egress_proxy/tests/smoke-egress.sh
 ```
 
 未设置开关时退出码为 2，且不调用 Docker。可附加一个公网 IPv4 参数，默认 `1.1.1.1`，直连对照端口固定为 443；真实 HTTP/HTTPS 目标固定为白名单中的 `example.com`。

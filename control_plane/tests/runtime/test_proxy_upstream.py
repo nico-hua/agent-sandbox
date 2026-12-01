@@ -10,7 +10,7 @@ import sys
 import pytest
 
 
-LOCAL = Path(__file__).resolve().parents[3] / "deploy" / "local"
+INGRESS_PROXY = Path(__file__).resolve().parents[3] / "ingress_proxy"
 TOKEN = "A" * 43
 FAILURE = "proxy authentication configuration failed\n"
 
@@ -18,8 +18,8 @@ FAILURE = "proxy authentication configuration failed\n"
 def run_entrypoint(tmp_path, overrides=None, *, nginx_fails=False):
     """Run an unchanged entrypoint except its template path and collect private renders."""
     script = tmp_path / "entrypoint.sh"
-    script.write_text((LOCAL / "proxy-entrypoint.sh").read_text().replace(
-        "/etc/nginx/proxy.conf.template", shlex.quote(str(LOCAL / "proxy.conf.template"))
+    script.write_text((INGRESS_PROXY / "proxy-entrypoint.sh").read_text().replace(
+        "/etc/nginx/proxy.conf.template", shlex.quote(str(INGRESS_PROXY / "proxy.conf.template"))
     ))
     tools = tmp_path / "bin"
     tools.mkdir()
@@ -36,7 +36,7 @@ sys.stdout.write(re.sub(r"\\$\\{([A-Za-z_][A-Za-z0-9_]*)\\}|\\$([A-Za-z_][A-Za-z
     nginx.write_text(f"#!{sys.executable}\n" + '''"""Record rendered config, modes and inherited credentials for both nginx calls."""
 import json, os, pathlib, stat, sys
 config = pathlib.Path(sys.argv[sys.argv.index("-c") + 1])
-record = {"args": sys.argv[1:], "config": config.read_text(), "path": str(config), "mode": stat.S_IMODE(config.stat().st_mode), "dir_mode": stat.S_IMODE(config.parent.stat().st_mode), "has_token": "SANDBOX_ACCESS_TOKEN" in os.environ}
+record = {"args": sys.argv[1:], "config": config.read_text(), "path": str(config), "mode": stat.S_IMODE(config.stat().st_mode), "dir_mode": stat.S_IMODE(config.parent.stat().st_mode), "has_token": "SANDBOX_ACCESS_TOKEN" in os.environ or "PROXY_AUTH_RULES" in os.environ}
 with open(os.environ["NGINX_CAPTURE"], "a") as output:
     output.write(json.dumps(record) + "\\n")
 if "-t" in sys.argv and os.environ.get("NGINX_FAIL"):
@@ -52,6 +52,7 @@ if "-t" in sys.argv and os.environ.get("NGINX_FAIL"):
         "request_uri": "CORRUPTED", "fixed_upstream": "CORRUPTED",
     }
     environment.update(overrides or {})
+    environment = {name: value for name, value in environment.items() if value is not None}
     if nginx_fails:
         environment["NGINX_FAIL"] = "1"
     result = subprocess.run(["/bin/sh", str(script)], env=environment,
@@ -85,6 +86,8 @@ def test_default_proxy_preserves_docker_routing_and_nginx_variables(tmp_path):
     {"SANDBOX_ACCESS_TOKEN": ""}, {"SANDBOX_ACCESS_TOKEN": "A" * 42},
     {"SANDBOX_ACCESS_TOKEN": "A" * 44}, {"SANDBOX_ACCESS_TOKEN": ";" * 43},
     {"SANDBOX_ACCESS_TOKEN": "é" * 43},
+    {"SANDBOX_PROXY_AUTH_VERSION": "disabled-v1"},
+    {"SANDBOX_PROXY_AUTH_VERSION": "disabled-v1", "SANDBOX_ACCESS_TOKEN": ""},
 ])
 def test_proxy_authentication_still_fails_closed(tmp_path, overrides):
     """The proxy enforces the exact v1 credential validation."""
@@ -105,7 +108,7 @@ def test_environment_cannot_override_internal_rendering_values(tmp_path):
     injection = "untrusted; include /tmp/injected.conf;"
     overrides = {name: injection for name in (
         "PROXY_AGENT_AUTHORITY", "PROXY_SERVICE_HOST", "PROXY_RESOLVER", "PROXY_SERVICES_GUARD",
-        "PROXY_CONNECT_TIMEOUT",
+        "PROXY_CONNECT_TIMEOUT", "PROXY_AUTH_RULES",
     )}
     result, records = run_entrypoint(tmp_path, overrides)
     assert result.returncode == 0
@@ -133,3 +136,16 @@ def test_urlsafe_token_characters_remain_valid(tmp_path):
     assert result.returncode == 0
     assert f"(?i:Bearer) {token}$" in records[-1]["config"]
     assert all(not record["has_token"] for record in records)
+
+
+def test_explicit_anonymous_proxy_opens_routes_and_still_strips_authorization(tmp_path):
+    """Render anonymous access only on explicit mode, keeping Agent and service forwarding guards."""
+    result, records = run_entrypoint(tmp_path, {
+        "SANDBOX_PROXY_AUTH_VERSION": "disabled-v1", "SANDBOX_ACCESS_TOKEN": None,
+    })
+    assert result.returncode == 0 and not result.stdout and not result.stderr
+    config = records[-1]["config"]
+    auth_rules = config.split("map $http_authorization $instance_authenticated {", 1)[1].split("}", 1)[0]
+    assert auth_rules.strip() == "default 1;"
+    assert config.count('proxy_set_header Authorization "";') == 4
+    assert 'if ($unsafe_proxy_path)' in config and 'if ($service_port_allowed = 0)' in config

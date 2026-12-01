@@ -126,6 +126,40 @@ async def test_real_proxy_rejects_other_credentials_before_agent_side_effects(tm
         client.close()
 
 
+async def test_real_entry_policy_survives_control_plane_reconfiguration(tmp_path: Path) -> None:
+    """Two service configurations sharing the same store see each proxy's creation policy."""
+    client = docker.from_env(timeout=5)
+    created: list[CreatedResource] = []
+    store = SQLiteLifecycleStore(tmp_path / "mixed-auth.sqlite3")
+    await store.initialize()
+    runtime = DockerRuntime(lambda: RecordingDockerClient(client, created))
+    protected_service = SandboxService(runtime, store)
+    anonymous_service = SandboxService(runtime, store, instance_auth_enabled=False)
+    try:
+        first = await protected_service.create()
+        second = await anonymous_service.create()
+        protected = await _ready_endpoint(anonymous_service, first.sandbox_id)
+        anonymous = await _ready_endpoint(protected_service, second.sandbox_id)
+        assert protected.auth_required and protected.access_token
+        assert anonymous.auth_required is False and anonymous.access_token is None
+        async with httpx.AsyncClient(timeout=10, trust_env=False) as http:
+            command = {"argv": ["printf", "ok"]}
+            path = "/v1/commands:run"
+            denied = await http.post(protected.url + path, json=command)
+            assert_http_error(denied, 401, "valid sandbox credential required")
+            authorized = await http.post(protected.url + path, json=command, headers={
+                "Authorization": "Bearer " + protected.access_token,
+            })
+            assert response_data(authorized)["stdout"] == "ok"
+            assert response_data(await http.post(anonymous.url + path, json=command))["stdout"] == "ok"
+            file_url = anonymous.url + "/v1/files?path=anonymous.txt"
+            assert response_data(await http.post(file_url, content=b"ok")) is None
+            assert (await http.get(file_url)).content == b"ok"
+    finally:
+        await asyncio.to_thread(_remove_owned_resources, client, list(reversed(created)))
+        client.close()
+
+
 def _test_labels(role: str, sandbox_id: str, transaction_id: str) -> dict[str, str]:
     """Give each private proxy experiment a complete independent ownership identity."""
     return {
