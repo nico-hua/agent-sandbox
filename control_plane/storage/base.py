@@ -10,6 +10,7 @@ from control_plane.domain.sandbox import (
 )
 from control_plane.domain.workspace import (
     WorkspaceBinding,
+    WorkspaceListPage,
     WorkspaceRecord,
 )
 
@@ -81,6 +82,10 @@ class LifecycleStore(Protocol):
 
     async def create_workspace(self, record: WorkspaceRecord) -> None:
         """Insert unoccupied version-zero pending workspace metadata without replacement."""
+        ...
+
+    async def list_workspaces(self, *, limit: int = 20, cursor: str | None = None) -> WorkspaceListPage:
+        """Read a bounded page of public workspace metadata and current holder IDs."""
         ...
 
     async def get_workspace(self, workspace_id: str) -> WorkspaceRecord | None:

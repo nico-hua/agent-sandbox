@@ -11,12 +11,12 @@ from agent_sandbox import APIError, ClientClosedError, ProtocolError
 from test_client import CONTROL, OTHER_SBX, SBX, STAMP, WSP, Recorder, failure_response, ok_response
 
 
-def cursor_for(sandbox_id=SBX, micros=None):
+def cursor_for(resource_id=SBX, micros=None):
     """Encode a synthetic cursor independently of server implementation imports."""
     delta = datetime.fromisoformat(STAMP) - datetime(1970, 1, 1, tzinfo=UTC)
     if micros is None:
         micros = (delta.days * 86400 + delta.seconds) * 1000000 + delta.microseconds
-    return "v1." + base64.urlsafe_b64encode(json.dumps([micros, sandbox_id], separators=(",", ":")).encode()).decode().rstrip("=")
+    return "v1." + base64.urlsafe_b64encode(json.dumps([micros, resource_id], separators=(",", ":")).encode()).decode().rstrip("=")
 
 
 def summary(**updates):
@@ -82,7 +82,7 @@ def test_states_workspace_and_extra_fields(state):
 @pytest.mark.parametrize("options", [
     {"limit": True}, {"limit": 0}, {"limit": -1}, {"limit": 101}, {"limit": "20"},
     {"limit": 1.0}, {"limit": None}, {"cursor": 1}, {"cursor": ""},
-    {"cursor": "v2.abcd"}, {"cursor": "x" * 257}, {"cursor": "v1.@@"},
+    {"cursor": "v2.abcd"}, {"cursor": "x" * 257}, {"cursor": "v1.@@"}, {"cursor": cursor_for(WSP)},
 ])
 def test_invalid_local_parameters_do_not_send_requests(options):
     """Strict local input checks prevent malformed pagination without HTTP side effects."""

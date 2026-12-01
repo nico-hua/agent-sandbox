@@ -52,7 +52,7 @@ from control_plane.domain.sandbox import (
     _new_transaction_id,
     _validate_environment,
 )
-from control_plane.domain.workspace import WorkspaceRecord
+from control_plane.domain.workspace import WorkspaceListPage, WorkspaceRecord
 from control_plane.runtime.base_runtime import AgentHealthProbe, SandboxRuntime
 from control_plane.services.endpoint_access import EndpointAccess
 from control_plane.services.sandbox_creation import (
@@ -156,6 +156,10 @@ class SandboxService:
     async def create_workspace(self, environment: str = "basic") -> WorkspaceRecord:
         """Create a registered independent workspace through the shared business entry."""
         return await self._workspaces.create_workspace(environment)
+
+    async def list_workspaces(self, *, limit: int = 20, cursor: str | None = None) -> WorkspaceListPage:
+        """List registered workspaces and holders from persisted metadata."""
+        return await self._workspaces.list_workspaces(limit=limit, cursor=cursor)
 
     async def get_workspace(self, workspace_id: str) -> WorkspaceRecord:
         """Return registered metadata with current volume identity verified."""

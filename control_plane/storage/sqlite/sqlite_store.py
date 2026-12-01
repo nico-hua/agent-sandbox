@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from control_plane.domain.endpoint import SandboxAccessCredential
+from control_plane.domain.pagination import encode_list_cursor
 from control_plane.domain.sandbox import (
     SandboxLifecycleRecord,
     SandboxListPage,
@@ -22,7 +23,10 @@ from control_plane.domain.sandbox import (
 from control_plane.domain.validation import _validate_lifecycle_times
 from control_plane.domain.workspace import (
     WorkspaceBinding,
+    WorkspaceListPage,
     WorkspaceRecord,
+    WorkspaceSummary,
+    validate_workspace_list_query,
 )
 from control_plane.storage.base import (
     LifecycleInstanceLimitExceeded,
@@ -522,6 +526,35 @@ class SQLiteLifecycleStore:
                 (record.workspace_id, record.creation_token, record.volume_name, record.image_id,
                  _microseconds(record.created_at), record.version, record.management_state),
             )
+
+    async def list_workspaces(self, *, limit: int = 20, cursor: str | None = None) -> WorkspaceListPage:
+        """Validate pagination before opening the connection in its own worker thread."""
+        position = validate_workspace_list_query(limit, cursor)
+        return await asyncio.to_thread(self._list_workspaces_sync, limit, position)
+
+    def _list_workspaces_sync(self, limit: int, position: tuple[int, str] | None) -> WorkspaceListPage:
+        """Read one bounded keyset page with each workspace's authoritative holder."""
+        condition = "" if position is None else " WHERE (w.created_at_us, w.workspace_id) > (?, ?)"
+        parameters = (limit + 1,) if position is None else (*position, limit + 1)
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT w.workspace_id, w.management_state, w.created_at_us, l.sandbox_id "
+                "FROM workspaces w LEFT JOIN lifecycle_records l ON l.workspace_id = w.workspace_id"
+                + condition + " ORDER BY w.created_at_us, w.workspace_id LIMIT ?", parameters,
+            ).fetchall()
+        try:
+            items = []
+            for row in rows[:limit]:
+                if type(row["created_at_us"]) is not int:
+                    raise ValueError("invalid persisted workspace creation time")
+                items.append(WorkspaceSummary.from_metadata(
+                    row["workspace_id"], row["management_state"], row["sandbox_id"],
+                    _EPOCH + timedelta(microseconds=row["created_at_us"]),
+                ))
+        except (ValueError, TypeError, OverflowError) as error:
+            raise LifecycleStoreError() from error
+        next_cursor = encode_list_cursor(items[-1].created_at, items[-1].workspace_id) if len(rows) > limit else None
+        return WorkspaceListPage(tuple(items), next_cursor)
 
     async def get_workspace(self, workspace_id: str) -> WorkspaceRecord | None:
         """Read workspace metadata and its holder from lifecycle records."""

@@ -236,6 +236,22 @@ Docker 后端将 `basic`、`python`、`node` 分别映射到 `agent-sandbox-basi
 
 SQLite 与 Docker 没有跨系统原子事务。Runtime 明确完成失败回滚后，Service 按原事务 ID 和版本清理预写记录；回滚不完整或结果不明确时保留记录。数据库有记录不表示实例已经创建成功或仍存在。SQLite 写入期间取消会等待最终提交结果；已提交而尚未开始 Runtime 时先补偿元数据，不能因取消异步等待就假定写入已停止。创建与补偿的首次、重复取消都等待关键收尾并读取后台异常。
 
+### 绑定与顺序复用
+
+创建实例时可传入已创建的独立工作区。以下示例使用默认环境 `basic`，且工作区也按该环境创建。见[创建独立工作区](#11-创建独立工作区)。
+
+```bash
+# WORKSPACE_ID 取自创建独立工作区响应的 data.workspace_id。
+curl -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" -i -X POST -H 'Content-Type: application/json' \
+  -d "{\"workspace_id\":\"$WORKSPACE_ID\"}" http://127.0.0.1:18083/v1/sandboxes
+# SANDBOX_ID 取自上一步响应。删除该实例后，其他实例即可绑定同一工作区。
+curl -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" -i -X DELETE "http://127.0.0.1:18083/v1/sandboxes/$SANDBOX_ID"
+```
+
+`POST /v1/sandboxes` 增加可选 `workspace_id`，显式 null、非法 ID 和类型返回 400。省略时继续创建原有私有卷，创建及查询响应不添加 `workspace_id: null`。显式绑定成功时，创建及查询响应附加 `workspace_id`。首次工作区创建保存的主镜像 ID 必须与本次所选环境解析结果完全相同；仅环境名称相同或基础发行版相同不足以保证兼容。镜像标签变动或不同镜像返回冲突，已有实例管理不依赖当前注册表。
+
+独占占用与 pending 生命周期记录在同一 SQLite 事务提交；创建失败或取消只有在实例清理及记录删除完成后才释放占用。删除实例、到期回收和创建补偿均保留显式工作区。显式绑定实例的 `DELETE ...?delete_workspace=true` 返回 409 `workspace must be deleted separately`，且不开始删除；先删除实例释放占用，再单独删除工作区。实例删除失败时占用保留，不能交给新实例；控制面重启仍从 SQLite 恢复占用。
+
 ### 创建错误
 
 | HTTP 状态码 | `message`                                            | 含义                                                          |
@@ -735,63 +751,177 @@ TTL 在暂停期间继续计算，未到期的暂停实例仍可续期；手动�
 
 暂停与恢复使用有限 Docker transport timeout，不套用只读查询的整体超时。请求取消或响应丢失不证明操作未执行；首次及重复取消均等待已开始的关键操作收尾并读取结果，再按状态查询或同一目标重试。多容器操作没有跨 Docker 原子事务；失败后可能保留部分状态，重试依据实际资源继续收敛，不重建容器或修改期限。
 
-## 11. 显式独立工作区
+## 11. 创建独立工作区
 
-工作区用于在不同实例之间顺序复用 `/workspace` 文件。它不保存进程内存、安装在只读镜像之外的系统状态、连接或后台命令；环境、CPU/内存、TTL、网络、入口仍属于实例。每个显式工作区同一时刻只允许一个实例持有，不能用作并发共享目录。历史私有卷不自动导入。
+### `POST /v1/workspaces`
 
-### 创建、查询与删除
+创建一个可在多个实例之间顺序复用的工作区。工作区保存挂载在 `/workspace` 下的文件，同一时刻只能由一个实例占用。进程、连接、后台命令、工作区以外的系统状态以及环境、CPU、内存、TTL 和网络配置均属于实例。
 
-`POST /v1/workspaces` 接受空请求、`{}` 或仅含 `environment` 的对象，缺省 `basic`。环境须已注册；不接受镜像、宿主路径、卷名或权限参数。实际请求体最多 4096 字节，超限返回 413。JSON 语法错误、未知或重复字段、非标准数值和非法的 `environment` 值（含 `null`）均返回 400。Docker 预检本地环境镜像并固定其镜像 ID。镜像由维护者预先准备。
+请求体可留空，也可提交 `{}` 或仅含 `environment` 的 JSON 对象。默认环境为 `basic`。控制面从已注册的环境解析并固定本地镜像 ID，镜像须预先准备。
 
 ```bash
-curl -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" -i -X POST -H 'Content-Type: application/json' \
-  -d '{"environment":"basic"}' http://127.0.0.1:18083/v1/workspaces
+curl -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" -i -X POST \
+  -H 'Content-Type: application/json' \
+  -d '{"environment":"basic"}' \
+  "http://127.0.0.1:18083/v1/workspaces"
 ```
 
-成功 200；`GET /v1/workspaces/{workspace_id}` 成功 200，结构相同：
+成功返回 HTTP 200。请将实际响应的 `data.workspace_id` 保存为 `WORKSPACE_ID`，后续查询、绑定和删除均使用这个值。
 
 ```json
-{"code":200,"message":"ok","data":{"workspace_id":"wsp_0123456789abcdef0123456789abcdef","status":"available","sandbox_id":null,"created_at":"2026-11-03T08:00:00Z"}}
+{
+  "code": 200,
+  "message": "ok",
+  "data": {
+    "workspace_id": "wsp_0123456789abcdef0123456789abcdef",
+    "status": "available",
+    "sandbox_id": null,
+    "created_at": "2026-11-03T08:00:00Z"
+  }
+}
 ```
 
-`workspace_id` 格式为 `wsp_` 加 32 位小写十六进制。`status` 为 `pending`、`available`、`occupied` 或 `deleting`；占用时 `sandbox_id` 为持有者，其他情况为 null。响应不暴露令牌、Docker 卷名、镜像 ID 或宿主路径。查询核验持久化身份及实际卷归属、驱动与容器引用，不修改资源；整体查询期限沿用 sandbox 查询配置。
+### 创建工作区错误
 
-`DELETE /v1/workspaces/{workspace_id}` 永久删除空闲工作区及文件，确认实际卷消失后才删除元数据，成功或合法 ID 已不存在时返回 200，`data` 为 `null`。占用中、创建未确认或引用不明时拒绝；已认领 deleting 可重试。创建取消或结果不明可能保留 pending 记录及卷，不自动接管、重建或删除；失败若带 `data.workspace_id`，调用方应保留用于诊断。没有列表、克隆、导入、自动工作区回收或 pending 修复接口。
+| HTTP 状态码 | `message` | 含义 |
+| --- | --- | --- |
+| 400 | `invalid workspace creation options` | JSON 语法错误、字段重复或未知、数值不符合 JSON 标准，或环境名无效（包括 `null` 和未注册的环境）。镜像、宿主路径、卷名及权限均为未知字段 |
+| 413 | `creation request body must not exceed 4096 bytes` | 实际读取的请求体超过 4096 字节 |
+| 409 | `workspace conflict` | 创建记录或确认版本时发生冲突 |
+| 500 | `internal server error` | JSON 顶层值为数组、字符串、数字、布尔值或 `null` |
+| 500 | `workspace operation failed` | 创建工作区卷或初始化失败 |
+| 503 | `workspace is unavailable` | 工作区元数据无法写入或确认 |
 
-### 绑定与顺序复用
+Docker 和镜像预检错误沿用实例创建的错误映射。创建取消或结果不明时可能留下 `pending` 记录及卷。错误响应若含 `data.workspace_id`，请保留该 ID 用于诊断。当前没有自动接管或修复 pending 工作区的接口。
+
+## 12. 列出全部独立工作区
+
+### `GET /v1/workspaces`
+
+分页列出当前控制面数据库登记的独立工作区，包括空闲、占用中、创建中和删除中的记录。首页可直接调用。控制面开启管理员认证时传入管理员 Bearer key，关闭时可省略认证头。
 
 ```bash
-# Set WORKSPACE_ID only to the ID returned by this creation.
-curl -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" -i -X POST -H 'Content-Type: application/json' \
-  -d "{\"workspace_id\":\"$WORKSPACE_ID\"}" http://127.0.0.1:18083/v1/sandboxes
-# Delete the returned sandbox before binding the same workspace again.
-curl -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" -i -X DELETE "http://127.0.0.1:18083/v1/sandboxes/$SANDBOX_ID"
-curl -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" -i -X DELETE "http://127.0.0.1:18083/v1/workspaces/$WORKSPACE_ID"
+curl -sS --noproxy 127.0.0.1 \
+  -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" \
+  'http://127.0.0.1:18083/v1/workspaces?limit=20'
 ```
 
-`POST /v1/sandboxes` 增加可选 `workspace_id`，显式 null、非法 ID 和类型返回 400。省略时继续创建原有私有卷，创建及查询响应不添加 `workspace_id: null`。显式绑定成功时，创建及查询响应附加 `workspace_id`。首次工作区创建保存的主镜像 ID 必须与本次所选环境解析结果完全相同；仅环境名称相同或基础发行版相同不足以保证兼容。镜像标签变动或不同镜像返回冲突，已有实例管理不依赖当前注册表。
+成功返回 HTTP 200。下面的示例中只有一个已被实例占用的工作区。
 
-独占占用与 pending 生命周期记录在同一 SQLite 事务提交；创建失败或取消只有在实例清理及记录删除完成后才释放占用。删除实例、到期回收和创建补偿均保留显式工作区。显式绑定实例的 `DELETE ...?delete_workspace=true` 返回 409 `workspace must be deleted separately`，且不开始删除；先删除实例释放占用，再单独删除工作区。实例删除失败时占用保留，不能交给新实例；控制面重启仍从 SQLite 恢复占用。
+```json
+{
+  "code": 200,
+  "message": "ok",
+  "data": {
+    "items": [
+      {
+        "workspace_id": "wsp_0123456789abcdef0123456789abcdef",
+        "status": "occupied",
+        "sandbox_id": "sbx_0123456789abcdef0123456789abcdef",
+        "created_at": "2026-11-03T08:00:00Z"
+      }
+    ],
+    "next_cursor": null
+  }
+}
+```
 
-| HTTP 状态码 | `message`                              | 含义                                             |
-| ----------- | ---------------------------------------- | ------------------------------------------------ |
-| 400         | `invalid workspace creation options`   | JSON 语法、创建字段或环境名无效                  |
-| 400         | `invalid workspace ID`                 | 路径中的工作区 ID 格式无效                       |
-| 404         | `workspace not found`                  | 已校验的工作区 ID 无记录，或经准确卷名核验已丢失 |
-| 409         | `workspace conflict`                   | 占用、镜像、身份、版本或管理状态冲突             |
-| 409         | `workspace must be deleted separately` | 显式工作区必须单独删除                           |
-| 503         | `workspace is unavailable`             | 实际工作区无法可靠验证                           |
-| 500         | `internal server error`                | 创建请求体成功解析为非对象 JSON                  |
-| 500         | `workspace operation failed`           | 创建、删除或最终确认失败                         |
-| 504         | `workspace query timed out`            | 只读查询超出整体期限                             |
+`limit` 默认为 20，允许 1～100。每页按创建时间升序排列，同一时刻创建的工作区按 ID 升序排列。当 `data.next_cursor` 有值时，把它原样保存为 `CURSOR` 并请求下一页，直到返回 `null`。空库返回 `items: []` 和 `next_cursor: null`。每次翻页读取当时的数据库，并发创建或删除可能影响后续页。
 
-Docker、镜像与元数据错误沿用既有稳定映射。错误不包含底层异常文本；workspace 领域错误可附带 `workspace_id` 供诊断。写操作不套用只读整体超时，取消需等待关键操作收尾，响应丢失不能证明未提交。
+```bash
+curl -sS --noproxy 127.0.0.1 -G \
+  -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" \
+  --data-urlencode 'limit=20' --data-urlencode "cursor=$CURSOR" \
+  'http://127.0.0.1:18083/v1/workspaces'
+```
 
-## 12. HTTP 方法
+`status` 和 `sandbox_id` 表示数据库记录的状态与占用关系。Docker 离线时，只要数据库可读仍可列出工作区。要核验实际卷的归属及引用，请按 ID 查询详情。实例默认创建的私有卷没有独立工作区记录。
+
+| HTTP 状态码 | `message` | 含义 |
+| --- | --- | --- |
+| 400 | `invalid workspace list parameters` | 未知或重复参数、非法页大小或无效游标 |
+| 401 | `authentication required` | 控制面开启认证，管理员凭据缺失或无效 |
+| 503 | `workspace list is unavailable` | 工作区记录无法读取 |
+| 504 | `workspace list query timed out` | 查询超出控制面的只读期限 |
+
+## 13. 查询独立工作区
+
+### `GET /v1/workspaces/{workspace_id}`
+
+按 ID 查询工作区的状态、占用实例和创建时间。`workspace_id` 格式为 `wsp_` 加 32 位小写十六进制字符。如需查找工作区 ID，请先[列出全部独立工作区](#12-列出全部独立工作区)。
+
+```bash
+curl -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" -i \
+  "http://127.0.0.1:18083/v1/workspaces/${WORKSPACE_ID}"
+```
+
+成功返回 HTTP 200。以下示例中，`sandbox_id` 是当前占用工作区的实例 ID。
+
+```json
+{
+  "code": 200,
+  "message": "ok",
+  "data": {
+    "workspace_id": "wsp_0123456789abcdef0123456789abcdef",
+    "status": "occupied",
+    "sandbox_id": "sbx_0123456789abcdef0123456789abcdef",
+    "created_at": "2026-11-03T08:00:00Z"
+  }
+}
+```
+
+| `status` | 含义 |
+| --- | --- |
+| `pending` | 已写入创建记录，尚未确认创建完成 |
+| `available` | 工作区空闲，可供镜像 ID 匹配的实例绑定 |
+| `occupied` | 工作区已被 `sandbox_id` 对应的实例占用 |
+| `deleting` | 已进入删除流程 |
+
+工作区未被占用时，`sandbox_id` 为 `null`。查询会核验持久化记录、实际卷的归属与驱动，以及容器对卷的引用。整个只读操作沿用 `sandbox_query_timeout`，响应仅包含上述四个业务字段。
+
+### 查询工作区错误
+
+| HTTP 状态码 | `message` | 含义 |
+| --- | --- | --- |
+| 400 | `invalid workspace ID` | 路径中的 ID 格式无效 |
+| 404 | `workspace not found` | 工作区无记录，或按精确卷名核验后确认卷已丢失 |
+| 409 | `workspace conflict` | 记录版本、实际卷归属或引用存在冲突 |
+| 503 | `workspace is unavailable` | 无法可靠读取工作区记录或核验实际卷 |
+| 504 | `workspace query timed out` | 查询超出整体期限 |
+
+## 14. 删除独立工作区
+
+### `DELETE /v1/workspaces/{workspace_id}`
+
+永久删除空闲工作区及其中的文件。如果工作区仍被实例占用，先[删除该实例](#8-删除-sandbox)释放占用，再用同一工作区 ID 调用本接口。对绑定了独立工作区的实例使用 `?delete_workspace=true` 会返回 HTTP 409 和 `workspace must be deleted separately`。
+
+```bash
+curl -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" -i -X DELETE \
+  "http://127.0.0.1:18083/v1/workspaces/${WORKSPACE_ID}"
+```
+
+控制面确认卷已消失后才删除元数据。成功返回 HTTP 200，对同一合法 ID 重复删除也返回相同响应。
+
+```json
+{"code":200,"message":"ok","data":null}
+```
+
+### 删除工作区错误
+
+| HTTP 状态码 | `message` | 含义 |
+| --- | --- | --- |
+| 400 | `invalid workspace ID` | 路径中的 ID 格式无效 |
+| 409 | `workspace conflict` | 工作区仍被占用、仍为 `pending`，或身份、版本及容器引用存在冲突 |
+| 500 | `workspace operation failed` | 删除卷或确认卷已消失时失败 |
+| 503 | `workspace is unavailable` | 无法可靠核验工作区或更新元数据 |
+
+创建和删除均不套用只读查询的整体超时。请求取消时控制面会等待已开始的关键操作收尾。如果删除响应丢失，可用原工作区 ID 重试，包括已经进入 `deleting` 的工作区。当前没有自动工作区回收、克隆或导入接口，历史私有卷也不会自动成为独立工作区。
+
+## 15. HTTP 方法
 
 通过认证后，使用当前路径未注册的方法时返回 HTTP 405 和统一 JSON。`Allow` 列出该路径所有已注册的方法，去重并按字母排序。例如 `/v1/sandboxes` 的 `Allow` 为 `GET, POST`。
 
-## 13. 当前限制
+## 16. 当前限制
 
 - 单管理员 key 与新动态实例 Token 分工不同；没有多租户授权、动态轮换或审计。旧入口未改造，容器内 Agent 未做权限分离，只能用于可信本机开发。
 - 创建允许 basic/python/node 环境及受约束的 CPU、内存和初始 TTL，缺省 basic、1800 秒；支持显式续期及周期或内部单轮回收，没有自动续期客户端或公开回收接口。

@@ -115,7 +115,7 @@ curl "${CURL_AUTH[@]}" -i -X DELETE "$CONTROL_URL/v1/sandboxes/$SANDBOX_ID?delet
 
 ### 5. 独立工作区复用
 
-先创建独立工作区，保存返回的 `workspace_id`。创建 A 时传入该 ID，获取 A 的入口和 Token 后，以相对路径上传文件。默认删除 A 会释放占用。用同一 `workspace_id` 和相同环境镜像创建 B，再通过 B 的入口及 Token 读取原文件。删除 B 后即可独立删除工作区。详情见 [工作区 API](docs/control_plane/API.md#11-显式独立工作区) 和 [Python 复用示例](examples/python-workspace-reuse.py)。
+先创建独立工作区，保存返回的 `workspace_id`。已有工作区的 ID 和占用状态可以从[工作区列表](docs/control_plane/API.md#12-列出全部独立工作区)查询。创建 A 时传入该 ID，获取 A 的入口和 Token 后，以相对路径上传文件。默认删除 A 会释放占用。用同一 `workspace_id` 和相同环境镜像创建 B，再通过 B 的入口及 Token 读取原文件。删除 B 后即可独立删除工作区。详情见 [工作区 API](docs/control_plane/API.md#11-创建独立工作区) 和 [Python 复用示例](examples/python-workspace-reuse.py)。
 
 ## 项目结构
 

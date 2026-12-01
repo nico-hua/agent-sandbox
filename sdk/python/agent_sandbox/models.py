@@ -39,11 +39,12 @@ def _resource_id(value: object, prefix: str, expected_id: str | None = None) -> 
     return resource_id
 
 
-def _utc_datetime(value: object) -> datetime:
-    """Parse explicit RFC3339 UTC timestamps with microsecond precision."""
+def _utc_datetime(value: object, *, exact_microseconds: bool = False) -> datetime:
+    """Parse explicit RFC3339 UTC times, rejecting precision loss for pagination keys."""
     timestamp = _string(value)
+    fraction = r"[0-9]{1,6}" if exact_microseconds else r"[0-9]+"
     if re.fullmatch(
-        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|\+00:00)",
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}" + rf"(?:\.{fraction})?(?:Z|\+00:00)",
         timestamp,
     ) is None:
         raise ProtocolError()
@@ -184,16 +185,24 @@ class WorkspaceInfo:
     sandbox_id: str | None = None
 
     @classmethod
-    def from_payload(cls, payload: object, *, expected_id: str | None = None) -> "WorkspaceInfo":
+    def from_payload(
+        cls, payload: object, *, expected_id: str | None = None, for_listing: bool = False,
+    ) -> "WorkspaceInfo":
         """Require explicit workspace identity, holder and UTC creation time."""
         data = _object(payload)
         if "sandbox_id" not in data:
             raise ProtocolError()
         sandbox_id = data["sandbox_id"]
+        status = _string(data.get("status"), nonempty=True)
+        if for_listing and (
+            status not in ("pending", "available", "occupied", "deleting")
+            or (status == "occupied") != (sandbox_id is not None)
+        ):
+            raise ProtocolError()
         return cls(
             workspace_id=_resource_id(data.get("workspace_id"), "wsp", expected_id),
-            status=_string(data.get("status"), nonempty=True),
-            created_at=_utc_datetime(data.get("created_at")),
+            status=status,
+            created_at=_utc_datetime(data.get("created_at"), exact_microseconds=for_listing),
             sandbox_id=None if sandbox_id is None else _resource_id(sandbox_id, "sbx"),
         )
 
@@ -249,8 +258,8 @@ class ReadyResult:
         return cls(_resource_id(data.get("sandbox_id"), "sbx", expected_id))
 
 
-def _sandbox_cursor_position(value: object) -> tuple[int, str]:
-    """Validate a bounded canonical v1 cursor without trusting it as authorization."""
+def _cursor_position(value: object, id_prefix: str) -> tuple[int, str]:
+    """Validate a bounded canonical v1 cursor for the requested resource kind."""
     if type(value) is not str or len(value) > 256 or re.fullmatch(r"v1\.[A-Za-z0-9_-]+", value) is None:
         raise ProtocolError()
     try:
@@ -260,19 +269,61 @@ def _sandbox_cursor_position(value: object) -> tuple[int, str]:
         if (type(position) is not list or len(position) != 2 or type(position[0]) is not int
                 or not -62135596800000000 <= position[0] <= 253402300799999999):
             raise ProtocolError()
-        sandbox_id = _resource_id(position[1], "sbx")
+        resource_id = _resource_id(position[1], id_prefix)
         canonical = base64.urlsafe_b64encode(json.dumps(position, separators=(",", ":")).encode("ascii")).decode("ascii").rstrip("=")
         if encoded != canonical:
             raise ProtocolError()
     except (ValueError, UnicodeError, binascii.Error, RecursionError):
         raise ProtocolError() from None
-    return position[0], sandbox_id
+    return position[0], resource_id
 
 
-def _management_position(created_at: datetime, sandbox_id: str) -> tuple[int, str]:
+def _list_position(created_at: datetime, resource_id: str) -> tuple[int, str]:
     """Compute exact integer UTC microseconds for ordering and cursor consistency."""
     delta = created_at - datetime(1970, 1, 1, tzinfo=timezone.utc)
-    return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds, sandbox_id
+    return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds, resource_id
+
+
+def _page_rows(data: dict[str, object], limit: int) -> list[object]:
+    """Require explicit items and continuation fields within the requested row limit."""
+    rows = data.get("items")
+    if type(rows) is not list or len(rows) > limit or "next_cursor" not in data:
+        raise ProtocolError()
+    return rows
+
+
+def _page_continuation(
+    positions: tuple[tuple[int, str], ...], limit: int, cursor: str | None,
+    continuation: object, id_prefix: str,
+) -> str | None:
+    """Check ordering, unique IDs and exclusive boundaries before returning the next cursor."""
+    if (any(previous >= following for previous, following in zip(positions, positions[1:]))
+            or len({resource_id for _, resource_id in positions}) != len(positions)):
+        raise ProtocolError()
+    if cursor is not None and positions and positions[0] <= _cursor_position(cursor, id_prefix):
+        raise ProtocolError()
+    if continuation is None:
+        return None
+    next_cursor = _string(continuation)
+    if not positions or len(positions) != limit or _cursor_position(next_cursor, id_prefix) != positions[-1]:
+        raise ProtocolError()
+    return next_cursor
+
+
+@dataclass(frozen=True)
+class WorkspaceListPage:
+    """One page of persisted workspace metadata and its optional continuation."""
+
+    items: tuple[WorkspaceInfo, ...]
+    next_cursor: str | None
+
+    @classmethod
+    def from_payload(cls, payload: object, *, limit: int = 20, cursor: str | None = None) -> "WorkspaceListPage":
+        """Parse workspace facts and verify their order and workspace-specific boundaries."""
+        data = _object(payload)
+        items = tuple(WorkspaceInfo.from_payload(row, for_listing=True) for row in _page_rows(data, limit))
+        positions = tuple(_list_position(row.created_at, row.workspace_id) for row in items)
+        return cls(items, _page_continuation(positions, limit, cursor, data["next_cursor"], "wsp"))
 
 
 @dataclass(frozen=True)
@@ -294,13 +345,8 @@ class SandboxManagementSummary:
         state = data["management_state"]
         if state not in ("pending", "active", "deleting"):
             raise ProtocolError()
-        for key in ("created_at", "expires_at"):
-            if re.fullmatch(
-                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|\+00:00)",
-                _string(data[key]),
-            ) is None:
-                raise ProtocolError()
-        created, expires = _utc_datetime(data["created_at"]), _utc_datetime(data["expires_at"])
+        created = _utc_datetime(data["created_at"], exact_microseconds=True)
+        expires = _utc_datetime(data["expires_at"], exact_microseconds=True)
         if expires < created:
             raise ProtocolError()
         workspace = data["workspace_id"]
@@ -321,28 +367,20 @@ class SandboxListPage:
     def from_payload(cls, payload: object, *, limit: int = 20, cursor: str | None = None) -> "SandboxListPage":
         """Check counts, bounds, strict ordering and continuation against the requested page."""
         data = _object(payload)
-        if not {"items", "next_cursor", "managed_count", "max_instances"} <= data.keys():
-            raise ProtocolError()
-        rows, count, maximum = data["items"], data["managed_count"], data["max_instances"]
-        if (type(rows) is not list or len(rows) > limit or type(count) is not int
+        rows = _page_rows(data, limit)
+        count, maximum = data.get("managed_count"), data.get("max_instances")
+        if (type(count) is not int
                 or not len(rows) <= count <= 2**63 - 1
                 or type(maximum) is not int or not 1 <= maximum <= 1024):
             raise ProtocolError()
         items = tuple(SandboxManagementSummary.from_payload(row) for row in rows)
-        positions = tuple(_management_position(row.created_at, row.sandbox_id) for row in items)
-        if (any(previous >= following for previous, following in zip(positions, positions[1:]))
-                or len({row.sandbox_id for row in items}) != len(items)):
-            raise ProtocolError()
-        if cursor is not None and positions and positions[0] <= _sandbox_cursor_position(cursor):
-            raise ProtocolError()
-        continuation = data["next_cursor"]
+        positions = tuple(_list_position(row.created_at, row.sandbox_id) for row in items)
+        continuation = _page_continuation(positions, limit, cursor, data["next_cursor"], "sbx")
         if cursor is None and (
             len(items) != min(limit, count) or (continuation is not None) != (count > limit)
         ):
             raise ProtocolError()
-        if continuation is not None:
-            next_position = _sandbox_cursor_position(continuation)
-            if not items or len(items) != limit or count <= len(items) or next_position != positions[-1]:
-                raise ProtocolError()
+        if continuation is not None and count <= len(items):
+            raise ProtocolError()
         # count may exceed a newly lowered maximum: this is valid persisted state.
         return cls(items, continuation, count, maximum)

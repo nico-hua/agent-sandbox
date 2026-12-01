@@ -11,8 +11,8 @@ from control_plane.api.errors import domain_error_response
 from control_plane.api.request import (
     MAX_JSON_BODY_BYTES,
     RequestBodyTooLarge,
+    parse_list_page,
     parse_sandbox_creation,
-    parse_sandbox_page,
     read_json_object,
 )
 from control_plane.api.response import error_response, success_response
@@ -133,7 +133,7 @@ def sandbox_router(
     async def list_sandboxes(request: Request) -> JSONResponse:
         """Read one authenticated, SQL-bounded management page under the query deadline."""
         try:
-            limit, cursor = parse_sandbox_page(request)
+            limit, cursor = parse_list_page(request)
             # Service validates the cursor and range before any storage read.
             result = await asyncio.wait_for(
                 service.list_sandboxes(limit=limit, cursor=cursor),

@@ -217,6 +217,14 @@ class WorkspaceUnavailable(WorkspaceError):
     """Report unavailable metadata or an unverified independent volume."""
 
 
+class WorkspaceListUnavailable(SandboxError):
+    """Report unavailable workspace collection metadata without exposing storage details."""
+
+
+class WorkspaceListTimeout(SandboxError):
+    """Report expiration of the read-only workspace collection deadline."""
+
+
 class WorkspaceOperationFailed(WorkspaceError):
     """Retain an uncertain workspace operation for identity-guarded diagnosis and retry."""
 

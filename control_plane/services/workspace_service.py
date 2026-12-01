@@ -13,6 +13,7 @@ from control_plane.domain.errors import (
     SandboxMetadataUnavailable,
     WorkspaceConflict,
     WorkspaceError,
+    WorkspaceListUnavailable,
     WorkspaceNotFound,
     WorkspaceOperationFailed,
     WorkspaceUnavailable,
@@ -25,8 +26,10 @@ from control_plane.domain.sandbox import (
 )
 from control_plane.domain.workspace import (
     WorkspaceBinding,
+    WorkspaceListPage,
     WorkspaceRecord,
     _validate_workspace_id,
+    validate_workspace_list_query,
 )
 from control_plane.runtime.base_runtime import SandboxRuntime
 from control_plane.storage.base import (
@@ -48,6 +51,14 @@ class WorkspaceService:
         self._store = store
         self._environment_names = environment_names
         self._clock = clock
+
+    async def list_workspaces(self, *, limit: int = 20, cursor: str | None = None) -> WorkspaceListPage:
+        """Read public management facts after validating the pagination position."""
+        validate_workspace_list_query(limit, cursor)
+        try:
+            return await self._store.list_workspaces(limit=limit, cursor=cursor)
+        except Exception as error:
+            raise WorkspaceListUnavailable() from error
 
     async def _read_workspace(self, workspace_id: str) -> WorkspaceRecord:
         """Read only registered workspace metadata, rejecting invalid and absent opaque IDs."""

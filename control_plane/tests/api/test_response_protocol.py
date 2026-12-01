@@ -39,6 +39,7 @@ async def test_framework_errors_and_health_share_envelope():
 @pytest.mark.anyio
 @pytest.mark.parametrize(("path", "allowed", "cache_control"), [
     ("/v1/sandboxes", "GET, POST", None),
+    ("/v1/workspaces", "GET, POST", None),
     ("/v1/sandboxes/sbx_" + "a" * 32, "DELETE, GET", None),
     ("/v1/workspaces/wsp_" + "a" * 32, "DELETE, GET", None),
     ("/healthz", "GET", None),

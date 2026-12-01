@@ -24,6 +24,7 @@ from control_plane.domain.endpoint import (
     SandboxEndpoint,
 )
 from control_plane.domain.maintenance import SandboxResourceInspection
+from control_plane.domain.pagination import encode_list_cursor
 from control_plane.domain.sandbox import (
     SandboxLifecycleRecord,
     SandboxListPage,
@@ -33,6 +34,7 @@ from control_plane.domain.sandbox import (
     encode_sandbox_cursor,
     validate_sandbox_list_query,
 )
+from control_plane.domain.workspace import WorkspaceListPage, WorkspaceRecord, WorkspaceSummary, validate_workspace_list_query
 from control_plane.runtime.base_runtime import AgentHealthProbe, SandboxRuntime
 from control_plane.storage.base import (
     LifecycleInstanceLimitExceeded,
@@ -78,6 +80,7 @@ class FakeLifecycleStore:
     def __init__(self) -> None:
         """Initialize per-test metadata and explicit initialization call tracking."""
         self.records: dict[str, SandboxLifecycleRecord] = {}
+        self.workspaces: dict[str, WorkspaceRecord] = {}
         self.credentials: dict[str, SandboxAccessCredential] = {}
         self.initialize_calls = 0
 
@@ -108,6 +111,20 @@ class FakeLifecycleStore:
                       row.expires_at, row.workspace_id) for row in records[:limit])
         next_cursor = encode_sandbox_cursor(items[-1].created_at, items[-1].sandbox_id) if len(records) > limit else None
         return SandboxListPage(items, next_cursor, len(self.records))
+
+    async def list_workspaces(self, *, limit: int = 20, cursor: str | None = None) -> WorkspaceListPage:
+        """Project independent workspace rows and their current lifecycle holders."""
+        position = validate_workspace_list_query(limit, cursor)
+        rows = sorted(self.workspaces.values(), key=lambda row: (row.created_at, row.workspace_id))
+        if position is not None:
+            anchor = (datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=position[0]), position[1])
+            rows = [row for row in rows if (row.created_at, row.workspace_id) > anchor]
+        holders = {record.workspace_id: record.sandbox_id for record in self.records.values() if record.workspace_id}
+        items = tuple(WorkspaceSummary.from_metadata(
+            row.workspace_id, row.management_state, holders.get(row.workspace_id), row.created_at,
+        ) for row in rows[:limit])
+        next_cursor = encode_list_cursor(items[-1].created_at, items[-1].workspace_id) if len(rows) > limit else None
+        return WorkspaceListPage(items, next_cursor)
 
     async def get_credential(self, sandbox_id: str, transaction_id: str) -> SandboxAccessCredential | None:
         """Return a secret only for the current lifecycle and credential transaction."""

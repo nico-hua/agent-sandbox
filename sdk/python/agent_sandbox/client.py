@@ -16,7 +16,7 @@ from .errors import (
     ReadinessTimeoutError, SDKTimeoutError, _TRANSIENT_READY, parse_api_error, unpack_response,
 )
 from .models import (CommandResult, EndpointConnection, ReadyResult, RenewalResult, SandboxInfo,
-                     SandboxListPage, ServiceConnection, WorkspaceInfo, _sandbox_cursor_position)
+                     SandboxListPage, ServiceConnection, WorkspaceInfo, WorkspaceListPage, _cursor_position)
 
 _UNSET = object()
 _FILE_LIMIT = 10 * 1024 * 1024
@@ -44,6 +44,21 @@ def _integer(value: object) -> int:
     if type(value) is not int:
         raise ValueError("expected an integer")
     return value
+
+
+def _list_params(limit: int, cursor: str | None, id_prefix: str) -> dict[str, str]:
+    """Build one page's query after checking the caller's limit and resource-specific cursor."""
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("limit must be an integer between 1 and 100")
+    params = {"limit": str(limit)}
+    if cursor is not None:
+        try:
+            _cursor_position(cursor, id_prefix)
+        except ProtocolError:
+            resource = {"sbx": "sandbox", "wsp": "workspace"}[id_prefix]
+            raise ValueError(f"invalid {resource} list cursor") from None
+        params["cursor"] = cursor
+    return params
 
 
 def _duration(value: object, *, zero: bool = False) -> float:
@@ -311,18 +326,9 @@ class SandboxClient:
     def list_sandboxes(self, limit: int = 20, cursor: str | None = None) -> SandboxListPage:
         """Fetch exactly one public management page using only control-plane credentials."""
         self._ensure_open()
-        if type(limit) is not int or not 1 <= limit <= 100:
-            raise ValueError("limit must be an integer between 1 and 100")
-        params = {"limit": str(limit)}
-        if cursor is not None:
-            try:
-                _sandbox_cursor_position(cursor)
-            except ProtocolError:
-                raise ValueError("invalid sandbox list cursor") from None
-            params["cursor"] = cursor
         return SandboxListPage.from_payload(self._request(
             "GET", self._base_url + "/v1/sandboxes",
-            control_plane=True, params=params,
+            control_plane=True, params=_list_params(limit, cursor, "sbx"),
         ), limit=limit, cursor=cursor)
 
     def get_sandbox(self, sandbox_id: str) -> "Sandbox":
@@ -340,6 +346,14 @@ class SandboxClient:
             control_plane=True,
         ))
         return Workspace(self, info.workspace_id, info)
+
+    def list_workspaces(self, limit: int = 20, cursor: str | None = None) -> WorkspaceListPage:
+        """Fetch one page of persisted workspace metadata using control-plane credentials."""
+        self._ensure_open()
+        return WorkspaceListPage.from_payload(self._request(
+            "GET", self._base_url + "/v1/workspaces",
+            control_plane=True, params=_list_params(limit, cursor, "wsp"),
+        ), limit=limit, cursor=cursor)
 
     def get_workspace(self, workspace_id: str) -> "Workspace":
         """Read an existing workspace without changing its occupancy."""

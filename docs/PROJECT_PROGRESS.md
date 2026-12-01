@@ -6,6 +6,8 @@
 
 ### 2026-12-01
 
+- 新增 `GET /v1/workspaces` 和 Python SDK 的 `list_workspaces()`，可以分页查询独立工作区及其占用实例。本机 HTTP 验证使用临时 SQLite 数据库，在 Docker socket 不可用时成功读取两页同一创建时间的记录，缺少管理员凭据时返回 401。WSL2 默认测试中控制面 2312 项通过、44 项跳过，SDK 607 项通过、1 项跳过。[工作区列表 API](control_plane/API.md#12-列出全部独立工作区)
+
 - 退役固定 Compose 开发栈，移除 `deploy/`。本机示例通过控制面创建实例并查询 endpoint。独立出口 smoke 迁至 `egress_proxy/tests/`，WSL2 下脚本语法检查和 10 项离线测试通过，未运行公网 smoke。[出口验证](egress_proxy/DESIGN.md#docker-镜像与独立-smoke)
 - 动态入口镜像的构建上下文迁至 `ingress_proxy/`。从仓库根目录独立构建镜像成功，代理配置渲染和分层检查 16 项通过。[入口设计](ingress_proxy/DESIGN.md) · [构建与实现](ingress_proxy/IMPLEMENTATION.md)
 - 动态实例的入口认证可通过 `control_plane/.env` 的 `AGENT_SANDBOX_INSTANCE_AUTH_ENABLED` 配置，默认开启。控制面重启后按新设置创建实例，已有实例保留原模式。显式匿名实例的 Agent 和服务入口均返回 `auth_required: false` 与 `access_token: null`。SDK 根据实例模式发送请求。[运行手册](control_plane/RUNBOOK.md#配置新实例的入口认证)

@@ -83,7 +83,7 @@ def parse_workspace_environment(payload: dict[str, object]) -> str:
     return environment
 
 
-def parse_sandbox_page(request: Request) -> tuple[int, str | None]:
+def parse_list_page(request: Request) -> tuple[int, str | None]:
     """Read one unambiguous list page before service-level limit and cursor checks."""
     pairs = list(request.query_params.multi_items())
     if any(key not in ("limit", "cursor") for key, _ in pairs) or len({key for key, _ in pairs}) != len(pairs):

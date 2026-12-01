@@ -54,6 +54,7 @@ with SandboxClient(
 | `SandboxClient` | `list_sandboxes(limit=20, cursor=None)` | 返回一页 `SandboxListPage`，不自动遍历；仅数据库管理摘要 |
 | `SandboxClient` | `get_sandbox(sandbox_id)` | GET 当前状态后返回 `Sandbox` |
 | `SandboxClient` | `create_workspace(*, environment=…)` | 返回新建 `Workspace`，默认环境由服务端决定 |
+| `SandboxClient` | `list_workspaces(limit=20, cursor=None)` | 返回一页 `WorkspaceListPage`，其中每项是 `WorkspaceInfo` |
 | `SandboxClient` | `get_workspace(workspace_id)` | GET 当前状态后返回 `Workspace` |
 | `SandboxClient` | `close()`、上下文管理器 | 关闭连接，不改变远端资源 |
 | `Sandbox` | `sandbox_id`、`info` | 不透明 ID、缓存的 `SandboxInfo` |
@@ -126,6 +127,22 @@ sandbox.delete()  # 默认保留 workspace
 SDK 严格校验 ID、UTC 微秒时间、管理状态、可空工作区、计数、排序、条目数和有界版本游标；兼容额外字段。`managed_count` 是该页快照内全部生命周期记录数，允许高于当前 `max_instances`。游标锚点删除后可继续翻页，但多次调用没有共同快照，并发创建、删除可能改变后续页。需要查询实际资源时按 ID 调用原有接口，可能返回 404。
 
 列表沿用管理员凭据分流、有限 HTTP 阶段超时、有界 JSON 读取和单次尝试策略。401、503、504 等立即返回 `APIError`，不以空页掩盖错误、不自动翻页、清理或修复。数据库只读可用时，Docker 不可用不影响列表。退出客户端仍只关闭连接。
+
+## 列出全部独立工作区
+
+在已打开的 `SandboxClient` 上逐页读取，直到 `next_cursor` 为 `None`。每项包含工作区 ID、数据库记录的状态、占用实例 ID 和创建时间。
+
+```python
+page = client.list_workspaces()
+while True:
+    for workspace in page.items:
+        print(workspace.workspace_id, workspace.status, workspace.sandbox_id)
+    if page.next_cursor is None:
+        break
+    page = client.list_workspaces(cursor=page.next_cursor)
+```
+
+默认每页 20 项，可通过 `limit` 指定 1～100。需要核验某个卷的当前状态时，调用 `client.get_workspace(workspace_id)`。[工作区列表 HTTP 契约](../control_plane/API.md#12-列出全部独立工作区)
 
 ## 访问实例内的 HTTP 服务
 
