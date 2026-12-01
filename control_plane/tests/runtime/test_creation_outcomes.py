@@ -105,6 +105,7 @@ def test_lost_create_response_stays_unknown_after_known_resources_rollback() -> 
         DockerCreationTransaction(lambda: client).create_sync(make_spec(), threading.Event())
     info = captured.value.creation_failure
     assert info.phase == "create_workspace"
+    assert not info.submissions_settled
     assert info.resource_state == errors.CreationResourceState.UNKNOWN
     assert client.network.removed.is_set()
     assert client.ingress.removed.is_set()
@@ -139,7 +140,7 @@ def test_committed_rollback_factory_failure_carries_unknown_recovery_evidence() 
         DockerCreationTransaction(fail_factory).rollback_committed(make_spec(), ())
     assert captured.value.creation_failure == errors.CreationFailureInfo(
         "rollback_committed", errors.CreationResourceState.UNKNOWN,
-        (errors.CleanupIssue("client", "open", "RuntimeError"),),
+        (errors.CleanupIssue("client", "open", "RuntimeError"),), submissions_settled=True,
     )
 
 
@@ -156,7 +157,7 @@ def test_creation_cleanup_failure_keeps_remaining_evidence_and_primary_cause() -
         (
             errors.CleanupIssue("container", "remove", "RuntimeError"),
             errors.CleanupIssue("container", "verify_removal", "ResourceRemaining"),
-        ),
+        ), submissions_settled=True,
     )
     assert isinstance(captured.value.__cause__, errors.SandboxCreateFailed)
     assert captured.value.__cause__.__cause__ is start_error
@@ -195,7 +196,7 @@ def test_committed_rollback_close_failure_keeps_unknown_recovery_state() -> None
         DockerCreationTransaction(lambda: client).rollback_committed(make_spec(), ())
     assert captured.value.creation_failure == errors.CreationFailureInfo(
         "rollback_committed", errors.CreationResourceState.UNKNOWN,
-        (errors.CleanupIssue("client", "close", "RuntimeError"),),
+        (errors.CleanupIssue("client", "close", "RuntimeError"),), submissions_settled=True,
     )
 
 

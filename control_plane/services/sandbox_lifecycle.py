@@ -36,10 +36,13 @@ async def mark_deleting(
         raise SandboxMetadataUnavailable(record.sandbox_id) from error
 
 
-async def remove_metadata(store: LifecycleStore, record: SandboxLifecycleRecord) -> None:
+async def remove_metadata(
+    store: LifecycleStore, record: SandboxLifecycleRecord, *, release_reservation: bool = True,
+) -> None:
     """Delete only the supplied transaction/version without refreshing a changed record."""
     worker = asyncio.create_task(store.delete(
         record.sandbox_id, record.transaction_id, expected_version=record.version,
+        release_reservation=release_reservation,
     ))
     try:
         await settle_task(worker, propagate_cancellation=True)
@@ -49,3 +52,14 @@ async def remove_metadata(store: LifecycleStore, record: SandboxLifecycleRecord)
         raise SandboxMetadataCleanupFailed(record.sandbox_id) from error
     except Exception as error:
         raise SandboxMetadataCleanupFailed(record.sandbox_id) from error
+
+
+async def settle_creation(
+    store: LifecycleStore, sandbox_id: str, transaction_id: str, *, cleaned: bool,
+) -> None:
+    """Record the final worker outcome even if the original lifecycle row disappeared."""
+    worker = asyncio.create_task(store.settle_creation(sandbox_id, transaction_id, cleaned=cleaned))
+    try:
+        await settle_task(worker)
+    except (Exception, asyncio.CancelledError) as error:
+        raise SandboxMetadataCleanupFailed(sandbox_id) from error

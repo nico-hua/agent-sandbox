@@ -5,7 +5,7 @@ import sqlite3
 
 from control_plane.storage.base import LifecycleSchemaError, LifecycleStoreError
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 LIFECYCLE_COLUMNS = "sandbox_id, transaction_id, created_at_us, expires_at_us, version, management_state, workspace_id"
 
 SCHEMA_DEFINITIONS = (
@@ -70,7 +70,43 @@ SCHEMA_DEFINITIONS = (
             SELECT RAISE(ABORT, 'workspace holder cannot change');
         END
     """),
+    # Deliberately independent of lifecycle_records: deletion can finish before a
+    # still-running Docker create, so cascading a reservation would lose its owner.
+    ("table", "resource_reservations", """
+        CREATE TABLE resource_reservations (
+            sandbox_id TEXT NOT NULL,
+            transaction_id TEXT NOT NULL,
+            cpu_millis INTEGER,
+            memory_mib INTEGER,
+            pids INTEGER,
+            containers INTEGER,
+            creating INTEGER NOT NULL CHECK (creating IN (0, 1)),
+            cleanup_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (cleanup_confirmed IN (0, 1)),
+            CHECK (creating + cleanup_confirmed <= 1),
+            PRIMARY KEY (sandbox_id, transaction_id),
+            CHECK (
+                (cpu_millis IS NULL AND memory_mib IS NULL AND pids IS NULL AND containers IS NULL)
+                OR (cpu_millis IS NOT NULL AND cpu_millis > 0 AND memory_mib IS NOT NULL AND memory_mib > 0
+                    AND pids IS NOT NULL AND pids > 0 AND containers IS NOT NULL AND containers > 0)
+            )
+        ) STRICT
+    """),
 )
+
+
+def check_reservations(connection: sqlite3.Connection) -> None:
+    """Validate stored costs, creator flags and coverage before trusting the ledger."""
+    # Reuse the table's exact STRICT and CHECK rules for rows written by an
+    # external connection with constraint enforcement disabled.
+    if connection.execute("PRAGMA quick_check(resource_reservations)").fetchone()[0] != "ok":
+        raise LifecycleStoreError()
+    if connection.execute(
+        "SELECT 1 FROM lifecycle_records l WHERE NOT EXISTS ("
+        "SELECT 1 FROM resource_reservations r WHERE r.sandbox_id = l.sandbox_id "
+        "AND r.transaction_id = l.transaction_id) LIMIT 1"
+    ).fetchone() is not None:
+        raise LifecycleStoreError()
+
 
 _SQL_TOKENS = re.compile(
     r"""'(?:''|[^'])*'|"(?:""|[^"])*"|[A-Za-z_][A-Za-z_0-9]*|[0-9]+|>=|<=|<>|!=|==|[^\s]""",
@@ -87,7 +123,7 @@ def _ddl_tokens(sql: str) -> tuple[str, ...]:
 
 
 def check_schema(connection: sqlite3.Connection) -> None:
-    """Verify the current version, owned DDL and foreign keys."""
+    """Verify the current schema version, exact owned DDL and foreign keys."""
     version, = connection.execute("PRAGMA user_version").fetchone()
     if version != SCHEMA_VERSION:
         raise LifecycleSchemaError()
@@ -118,3 +154,4 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
             connection.execute(sql)
         connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     check_schema(connection)
+    check_reservations(connection)

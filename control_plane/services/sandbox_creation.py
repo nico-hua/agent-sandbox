@@ -19,8 +19,10 @@ from control_plane.domain.errors import (
     SandboxInstanceLimitExceeded,
     SandboxMetadataConflict,
     SandboxMetadataUnavailable,
+    SandboxResourceBudgetExceeded,
     WorkspaceConflict,
 )
+from control_plane.domain.resources import ResourceBudget, ResourceCost, creation_cost
 from control_plane.domain.sandbox import (
     SandboxCreateOptions,
     SandboxCreateResult,
@@ -29,11 +31,16 @@ from control_plane.domain.sandbox import (
 )
 from control_plane.domain.workspace import WorkspaceBinding
 from control_plane.runtime.base_runtime import SandboxRuntime
-from control_plane.services.sandbox_lifecycle import mark_deleting, remove_metadata
+from control_plane.services.sandbox_lifecycle import (
+    mark_deleting,
+    remove_metadata,
+    settle_creation,
+)
 from control_plane.services.workspace_service import WorkspaceService
 from control_plane.storage.base import (
     LifecycleInstanceLimitExceeded,
     LifecycleRecordNotFound,
+    LifecycleResourceBudgetExceeded,
     LifecycleStore,
     LifecycleStoreConflict,
 )
@@ -85,7 +92,7 @@ class SandboxCreation:
     def __init__(
         self, runtime: SandboxRuntime, store: LifecycleStore, workspaces: WorkspaceService,
         instance_operation: Callable[[str], AbstractAsyncContextManager[None]],
-        max_instances: int,
+        max_instances: int, resource_budget: ResourceBudget,
     ) -> None:
         """Use the same adapters and instance coordination as other lifecycle operations."""
         self._runtime = runtime
@@ -93,6 +100,12 @@ class SandboxCreation:
         self._workspaces = workspaces
         self._instance_operation = instance_operation
         self._max_instances = max_instances
+        self._resource_budget = resource_budget
+        self._running: set[tuple[str, str]] = set()
+
+    def owns(self, record: SandboxLifecycleRecord) -> bool:
+        """Identify the local creator that will settle this exact pending transaction."""
+        return (record.sandbox_id, record.transaction_id) in self._running
 
     async def run(self, spec: SandboxSpec, *, workspace_id: str | None) -> SandboxCreateResult:
         """Persist, create and activate one admitted specification, including any compensation."""
@@ -111,9 +124,22 @@ class SandboxCreation:
             SandboxAccessCredential(sandbox_id, spec.transaction_id, spec.access_token)
             if spec.instance_auth_enabled else None
         )
-        await self._prewrite(record, spec.workspace, credential=credential)
-        await self._create_runtime(spec, record)
-        await self._activate(record)
+        await self._prewrite(
+            record, creation_cost(spec.resources, spec.network), spec.workspace, credential=credential,
+        )
+        identity = sandbox_id, spec.transaction_id
+        self._running.add(identity)
+        try:
+            await self._create_runtime(spec, record)
+            try:
+                await self._activate(record)
+            except (Exception, asyncio.CancelledError):
+                # Runtime already acknowledged creation. A fresh exact deletion
+                # can verify cleanup even when activation could not be confirmed.
+                await settle_creation(self._store, *identity, cleaned=False)
+                raise
+        finally:
+            self._running.discard(identity)
         return SandboxCreateResult(
             sandbox_id=sandbox_id, status="started",
             created_at=created_at, expires_at=expires_at,
@@ -121,18 +147,20 @@ class SandboxCreation:
         )
 
     async def _prewrite(
-        self, record: SandboxLifecycleRecord, workspace: WorkspaceBinding | None = None,
+        self, record: SandboxLifecycleRecord, cost: ResourceCost, workspace: WorkspaceBinding | None = None,
         *, credential: SandboxAccessCredential | None = None,
     ) -> None:
         """Finish the pending write before resource creation, settling and compensating cancellation."""
         if workspace is None:
             operation = self._store.create(
                 record, credential=credential, max_instances=self._max_instances,
+                cost=cost, budget=self._resource_budget,
             )
         else:
             operation = self._store.create_with_workspace(
                 record, workspace, expected_workspace_version=workspace.version - 1,
                 credential=credential, max_instances=self._max_instances,
+                cost=cost, budget=self._resource_budget,
             )
         worker = asyncio.create_task(operation)
         try:
@@ -142,20 +170,25 @@ class SandboxCreation:
             # the write, then compensate only our original transaction and version.
             try:
                 await settle_task(worker)
-            except (LifecycleStoreConflict, LifecycleInstanceLimitExceeded):
-                # Both outcomes prove that this pending insert did not commit.
+            except (LifecycleStoreConflict, LifecycleInstanceLimitExceeded, LifecycleResourceBudgetExceeded):
+                # A rejected transaction never submitted Docker work.
                 raise cancellation
             except (Exception, asyncio.CancelledError) as error:
                 raise SandboxMetadataUnavailable(record.sandbox_id) from error
+            await settle_creation(self._store, record.sandbox_id, record.transaction_id, cleaned=True)
             await remove_metadata(self._store, record)
             raise
         except LifecycleInstanceLimitExceeded as error:
             raise SandboxInstanceLimitExceeded() from error
+        except LifecycleResourceBudgetExceeded as error:
+            raise SandboxResourceBudgetExceeded() from error
         except LifecycleStoreConflict as error:
             if workspace is not None:
                 raise WorkspaceConflict(workspace.workspace_id) from error
             raise SandboxMetadataConflict(record.sandbox_id) from error
         except Exception as error:
+            # Without a commit acknowledgement we cannot assume ownership
+            # or alter an existing reservation for this identity.
             raise SandboxMetadataUnavailable(record.sandbox_id) from error
 
     async def _activate(self, record: SandboxLifecycleRecord) -> None:
@@ -196,7 +229,11 @@ class SandboxCreation:
     async def _rollback_created(self, record: SandboxLifecycleRecord) -> None:
         """Compensate a confirmed creation and settle cleanup through repeated cancellation."""
         cleanup = asyncio.create_task(self._finish_creation_rollback(record))
-        await settle_task(cleanup)
+        try:
+            await settle_task(cleanup)
+        except (Exception, asyncio.CancelledError):
+            await settle_creation(self._store, record.sandbox_id, record.transaction_id, cleaned=False)
+            raise
 
     async def _finish_creation_rollback(self, record: SandboxLifecycleRecord) -> None:
         """Coordinate deletion intent and compensation of committed or late-created resources."""
@@ -237,6 +274,7 @@ class SandboxCreation:
                 "compensate_runtime", CreationResourceState.UNKNOWN,
             )
             raise cleanup_error from error
+        await settle_creation(self._store, record.sandbox_id, record.transaction_id, cleaned=True)
 
     async def _create_runtime(
         self, spec: SandboxSpec, record: SandboxLifecycleRecord,
@@ -252,6 +290,7 @@ class SandboxCreation:
             except asyncio.CancelledError:
                 # Runtime may return CancelledError only after exact rollback.
                 # Incomplete cleanup must use an error that preserves recovery metadata.
+                await settle_creation(self._store, record.sandbox_id, record.transaction_id, cleaned=True)
                 await remove_metadata(self._store, record)
                 raise cancellation
             except Exception as error:  # noqa: BLE001
@@ -276,8 +315,13 @@ class SandboxCreation:
         if info.resource_state in {
             CreationResourceState.UNCHANGED, CreationResourceState.ROLLED_BACK,
         }:
+            await settle_creation(self._store, record.sandbox_id, record.transaction_id, cleaned=True)
             await remove_metadata(self._store, record)
             return
+        if info.submissions_settled or info.resource_state == CreationResourceState.REMAINING:
+            await settle_creation(self._store, record.sandbox_id, record.transaction_id, cleaned=False)
+        # UNKNOWN may include a daemon-side create whose acknowledgement was
+        # lost. Keep it unresolved even when the local transport has returned.
         if isinstance(error, SandboxCleanupFailed):
             error.creation_failure = info
             raise error

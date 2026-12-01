@@ -43,7 +43,7 @@ PYTHONPATH=.. uv run --locked uvicorn custom_environment_app:create_app --factor
 uv run --locked uvicorn control_plane.app:app --app-dir .. --host 127.0.0.1 --port 18083
 ```
 
-应用从固定的 `control_plane/.env` 读取配置。缺项或空值使用默认值。`AGENT_SANDBOX_RUNTIME` 默认 `docker`，其他值会阻止启动。`AGENT_SANDBOX_DATABASE_PATH` 可指定数据库，相对路径以 `control_plane/` 为基准。认证、超时、回收、恢复、容量和镜像映射的格式见 [环境文件模板](../../control_plane/.env.example)。
+应用从固定的 `control_plane/.env` 读取配置。常规配置的缺项或空值使用默认值。资源预算须省略或填写正整数。`AGENT_SANDBOX_RUNTIME` 默认 `docker`，其他值会阻止启动。`AGENT_SANDBOX_DATABASE_PATH` 可指定数据库，相对路径以 `control_plane/` 为基准。认证、超时、回收、恢复、容量和镜像映射的格式见 [环境文件模板](../../control_plane/.env.example)。
 
 ### 配置新实例的入口认证
 
@@ -61,7 +61,43 @@ SSE 已开始的事件、文件下载的字节格式、用户应用响应及 Egr
 
 ## 数据库初始化
 
-启动持有实际数据库路径的 RunLock 后，初始化空新库或核验现有 schema 7 的完整 DDL 和外键。版本或结构不匹配时，控制面拒绝启动并保留数据库内容。需要使用新库时，通过 `.env` 中的 `AGENT_SANDBOX_DATABASE_PATH` 指定新的数据库路径。
+控制面取得实际数据库路径的 RunLock 后，在写事务中将空库初始化为 schema 8。已有数据库必须是 schema 8，并通过完整 DDL、外键和预留记录校验。版本不匹配时启动失败，原文件保持完整。如需启用独立的新库，在 `control_plane/.env` 中将 `AGENT_SANDBOX_DATABASE_PATH` 指向新路径；旧实例仍归原数据库管理。
+
+## 同库资源预算
+
+在 `control_plane/.env` 独立设置下列上限，重启控制面后生效。启用的每一项都必须是正整数，留空会阻止启动。删除或注释某一项即可取消该维度的限制。
+
+| 配置 | 统计单位 |
+| --- | --- |
+| `AGENT_SANDBOX_BUDGET_CPU_MILLIS` | CPU 毫核，1000 表示一个 CPU |
+| `AGENT_SANDBOX_BUDGET_MEMORY_MIB` | 内存 MiB |
+| `AGENT_SANDBOX_BUDGET_PIDS` | 所有受管容器的 PID 限额之和 |
+| `AGENT_SANDBOX_BUDGET_CONTAINERS` | 受管容器个数 |
+
+每次创建的预留为主容器、入口代理和所需出口代理的配置上限之和。默认规格占用 1500 毫核、320 MiB、96 个 PID 和 2 个容器。非空域名白名单再占用 500 毫核、128 MiB、32 个 PID 和 1 个容器。例如容器预算为 4 时，两个默认实例正好用满；一个带出口的实例创建后还剩 1 个容器，无法再创建默认实例。每个启用维度都必须容纳新请求。暂停、CPU 空闲、到期等待回收均沿用原预留。调低预算后已有实例继续运行。
+
+预算覆盖使用该数据库创建的实例。独立工作区卷、已保留卷的磁盘空间、其他数据库及宿主机上的其他工作负载均在本预算的统计范围之外。即使关闭全部预算，新创建也会记录完整成本，便于以后启用。
+
+出现 `sandbox resource budget exceeded` 时，可用只读 SQLite 连接打开实际配置的数据库，执行以下查询。第一列给出未知成本的条数，其他四列是已知预留之和。空表的已知合计为零。
+
+```sql
+SELECT COUNT(*) - COUNT(cpu_millis) AS unknown_count,
+       COALESCE(SUM(cpu_millis), 0) AS cpu_millis,
+       COALESCE(SUM(memory_mib), 0) AS memory_mib,
+       COALESCE(SUM(pids), 0) AS pids,
+       COALESCE(SUM(containers), 0) AS containers
+FROM resource_reservations;
+```
+
+启用任一预算且 `unknown_count > 0` 时，新建会被拒绝。可用以下查询定位成本未知的预留，按原事务核实资源并通过正常删除或回收完成清理。
+
+```sql
+SELECT sandbox_id, transaction_id FROM resource_reservations WHERE cpu_millis IS NULL;
+```
+
+删除可能先于正在执行的创建返回。按实例 ID 和原事务 ID 查询 `resource_reservations` 可看到仍占用的额度。创建线程收尾并按原身份清理后自动释放。若迟到创建的补偿失败，待 Docker 可用后重试该实例的 DELETE；控制面会依据保存的原事务重新核验。重启会保留这些预留。
+
+若进程中断或 Docker 创建应答丢失，`creating = 1` 表示控制面仍缺少创建收尾证据。完整 pending 实例可走下文的离线恢复。其他情况保留预留及现有记录，删除可能返回 409。需要人工核实时，先停止使用该库的控制面，备份数据库，记录原实例 ID、事务 ID 和 Docker 操作证据。只有核实原创建调用已经结束，且 Docker daemon 不会再执行该事务的迟到写入，才可在持有该库 `SQLiteRunLock` 的离线维护会话中调用 `SQLiteLifecycleStore.settle_creation(sandbox_id, transaction_id, cleaned=False)`。此操作保留全部额度。随后重启控制面并重试原实例 DELETE，由 Runtime 执行精确清理和复查。若只能确认没有运行中的控制面或一次 Docker 查询为空，继续保留预留。
 
 ## 离线恢复单个 pending 实例
 
@@ -72,7 +108,7 @@ SANDBOX_ID=sbx_0123456789abcdef0123456789abcdef
 uv run --project control_plane --locked python -m control_plane.ops.recover_pending --sandbox-id "$SANDBOX_ID"
 ```
 
-命令使用控制面的 `.env` 和数据库路径，非阻塞获取同一把 RunLock。数据库缺失、为空或 schema 不兼容时，现有 Store 查询会失败。确认时重新核验原事务的 Docker 资源、就绪状态、工作区绑定、入口和凭据，随后重读记录并检查期限。提交只将目标的 `management_state` 改为 `active`，并将版本递增一次。原期限、入口、凭据和工作区占用继续沿用。确认恢复后重启控制面，可通过实例列表、详情和入口接口继续管理原实例。
+命令使用控制面的 `.env` 和数据库路径，非阻塞获取同一把 RunLock。数据库缺失、为空或 schema 不兼容时，现有 Store 查询会失败。确认时重新核验原事务的 Docker 资源、就绪状态、工作区绑定、入口和凭据，随后重读记录并检查期限。提交将目标的 `management_state` 改为 `active`，版本递增一次，并在原预留上确认创建已收尾。原期限、入口、凭据和工作区占用继续沿用。确认恢复后重启控制面，可通过实例列表、详情和入口接口继续管理原实例。
 
 正常运行的命令向标准输出写一条 JSON。确认恢复退出码为 0，跳过或失败为 1。参数错误在读取配置前退出，退出码为 2，用法说明写入标准错误。
 
@@ -88,7 +124,7 @@ uv run --project control_plane --locked python -m control_plane.ops.recover_pend
 | `skipped` | `workspace_binding_conflict`、`sandbox_identity_mismatch`、`sandbox_endpoint_unavailable`、`sandbox_endpoint_auth_unavailable` | 核对原工作区绑定、实例身份和入口。 |
 | `skipped` | `pending_record_changed` | 重读目标，确认当前记录和版本。 |
 | `failed` | `control_plane_busy` | 控制面或另一个运维进程正在持锁。待它退出后再执行。 |
-| `failed` | `control_plane_lock_failed`、`control_plane_configuration_invalid`、`sandbox_metadata_unavailable`、`docker_unavailable` | 检查本机锁、`.env`、已有 schema 7 数据库或 Docker daemon。 |
+| `failed` | `control_plane_lock_failed`、`control_plane_configuration_invalid`、`sandbox_metadata_unavailable`、`docker_unavailable` | 检查本机锁、`.env`、已初始化的 schema 8 数据库或 Docker daemon。 |
 | `failed` | `sandbox_query_failed`、`sandbox_recovery_failed` | 本次核验失败。用诊断接口复查目标资源与归属。 |
 | `failed` | `pending_activation_uncertain`、`pending_recovery_interrupted` | 重新查询实际管理状态。提交可能已经完成。 |
 

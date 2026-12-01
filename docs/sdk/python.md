@@ -229,6 +229,8 @@ SDK 要求成功 JSON 响应为 HTTP 200，顶层仅含 `code`、`message`、`da
 | 413 / 429 | `payload_too_large` / `too_many_requests` |
 | 500 / 503 / 504 | `internal_error` / `unavailable` / `gateway_timeout` |
 
+创建时同库 CPU、内存、PID 或容器预算不足会返回 HTTP 429，SDK 错误类别为 `too_many_requests`，服务端消息为 `sandbox resource budget exceeded`。请求参数和重试行为沿用现有创建接口。[同库资源预算](../control_plane/RUNBOOK.md#同库资源预算)
+
 SDK 为创建沙箱、续期和创建工作区发送 JSON 对象。直接调用这三个 HTTP 接口时，顶层为非对象的合法 JSON 返回 500，JSON 语法错误和非法对象字段返回 400。 [控制面 JSON 请求体错误](../control_plane/API.md#json-请求体错误)
 
 未知状态、非 JSON、结构或状态不符的错误使用 `http_error` 和固定消息，SDK 按有界方式读取原始响应。有效错误的诊断 ID 来自 `data`。`str(APIError)` 只包含 HTTP 状态与错误码，不包含响应 message 或原始正文；如需记录 `message`，由调用方决定诊断信息的保存范围。

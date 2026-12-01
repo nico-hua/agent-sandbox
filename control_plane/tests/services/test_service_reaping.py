@@ -99,13 +99,15 @@ class ReapStore(SQLiteLifecycleStore):
         )
 
     async def delete(
-        self, sandbox_id: str, transaction_id: str, *, expected_version: int,
+        self, sandbox_id: str, transaction_id: str, *, expected_version: int, release_reservation: bool = True,
     ) -> None:
         """Fail one selected metadata cleanup while retaining the actual deleting row."""
         if sandbox_id in self.fail_deletion:
             self.fail_deletion.remove(sandbox_id)
             raise LifecycleStoreError()
-        await super().delete(sandbox_id, transaction_id, expected_version=expected_version)
+        await super().delete(
+            sandbox_id, transaction_id, expected_version=expected_version, release_reservation=release_reservation,
+        )
 
 
 @pytest.fixture
@@ -338,7 +340,7 @@ async def test_database_outage_after_cleanup_failure_stops_before_next_runtime_c
     runtime = ReapRuntime()
 
     async def fail_cleanup(
-        sandbox_id: str, transaction_id: str, *, expected_version: int,
+        sandbox_id: str, transaction_id: str, *, expected_version: int, release_reservation: bool,
     ) -> None:
         """Model a database outage beginning after the first runtime deletion succeeds."""
         store.fail_claim = True

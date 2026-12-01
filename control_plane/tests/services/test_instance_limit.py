@@ -16,7 +16,7 @@ from control_plane.domain.endpoint import SandboxAccessCredential
 from control_plane.domain.sandbox import SandboxCreateOptions, SandboxLifecycleRecord
 from control_plane.domain.workspace import WorkspaceBinding
 from control_plane.services.sandbox_service import SandboxService
-from control_plane.storage.sqlite import sqlite_store as storage
+from control_plane.storage import base as storage
 from control_plane.storage.sqlite.sqlite_store import SQLiteLifecycleStore
 from control_plane.tests.http_assertions import assert_failure
 from control_plane.tests.fakes import (

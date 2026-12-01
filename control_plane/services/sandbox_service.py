@@ -39,6 +39,7 @@ from control_plane.domain.maintenance import (
     SandboxReapResult,
     SandboxResourceInspection,
 )
+from control_plane.domain.resources import ResourceBudget
 from control_plane.domain.sandbox import (
     BUILTIN_ENVIRONMENTS,
     MAX_CUSTOM_ENVIRONMENTS,
@@ -60,7 +61,11 @@ from control_plane.services.sandbox_creation import (
     build_spec,
     validate_creation_options,
 )
-from control_plane.services.sandbox_lifecycle import mark_deleting, remove_metadata
+from control_plane.services.sandbox_lifecycle import (
+    mark_deleting,
+    remove_metadata,
+    settle_creation,
+)
 from control_plane.services.sandbox_maintenance import SandboxMaintenance
 from control_plane.services.sandbox_queries import (
     SandboxQueries,
@@ -100,6 +105,7 @@ class SandboxService:
         agent_probe: AgentHealthProbe | None = None,
         max_concurrent_creates: int = DEFAULT_MAX_CONCURRENT_CREATES,
         max_instances: int = DEFAULT_MAX_INSTANCES,
+        resource_budget: ResourceBudget = ResourceBudget(),
         environment_names: Collection[str] | None = None,
         instance_auth_enabled: bool = True,
     ) -> None:
@@ -110,6 +116,8 @@ class SandboxService:
             raise ValueError("max_instances must be an integer between 1 and 1024")
         if type(instance_auth_enabled) is not bool:
             raise ValueError("instance_auth_enabled must be a boolean")
+        if type(resource_budget) is not ResourceBudget:
+            raise ValueError("resource_budget must be a ResourceBudget")
         self._instance_auth_enabled = instance_auth_enabled
         names = BUILTIN_ENVIRONMENTS if environment_names is None else environment_names
         if (
@@ -137,7 +145,9 @@ class SandboxService:
         )
         self._clock = clock if clock is not None else _utc_now
         self._workspaces = WorkspaceService(runtime, store, self._environment_names, self._now)
-        self._creation = SandboxCreation(runtime, store, self._workspaces, self._instance_operation, max_instances)
+        self._creation = SandboxCreation(
+            runtime, store, self._workspaces, self._instance_operation, max_instances, resource_budget,
+        )
         self._queries = SandboxQueries(runtime, store, self._workspaces, agent_probe, max_instances)
         self._endpoint_access = EndpointAccess(runtime, store, self._queries)
         self._maintenance = SandboxMaintenance(runtime, store, self._workspaces, self._now, self._reap_candidate)
@@ -369,15 +379,41 @@ class SandboxService:
         if record is not None and record.workspace_id is not None and delete_workspace:
             raise WorkspaceDeleteProtected(record.workspace_id)
         if record is None:
+            try:
+                orphans = await self._store.get_orphan_reservations(sandbox_id)
+            except Exception as error:
+                raise SandboxMetadataUnavailable(sandbox_id) from error
+            if orphans:
+                for transaction_id, creating in orphans:
+                    if creating:
+                        # A delayed worker could still recreate resources after a rescan.
+                        raise SandboxMetadataConflict(sandbox_id)
+                    await self._runtime.delete(
+                        sandbox_id, expected_transaction_id=transaction_id,
+                        delete_workspace=delete_workspace,
+                    )
+                    await settle_creation(self._store, sandbox_id, transaction_id, cleaned=True)
+                return
             # Legacy instances may lack lifecycle rows; Runtime still verifies resource ownership.
             await self._runtime.delete(sandbox_id, delete_workspace=delete_workspace)
             return
         # Claim this exact version as deleting to block renewal before destructive runtime work.
+        release = await self._deletion_can_release(record)
         deleting = await mark_deleting(self._store, record)
-        await self._delete_record(deleting, delete_workspace=delete_workspace)
+        await self._delete_record(deleting, release_reservation=release, delete_workspace=delete_workspace)
+
+    async def _deletion_can_release(self, record: SandboxLifecycleRecord) -> bool:
+        """Keep interrupted identities recoverable until the original submission is settled."""
+        try:
+            creating = await self._store.creation_in_progress(record.sandbox_id, record.transaction_id)
+        except Exception as error:
+            raise SandboxMetadataUnavailable(record.sandbox_id) from error
+        if creating and not self._creation.owns(record):
+            raise SandboxMetadataConflict(record.sandbox_id)
+        return not creating
 
     async def _delete_record(
-        self, record: SandboxLifecycleRecord, *, delete_workspace: bool = False,
+        self, record: SandboxLifecycleRecord, *, release_reservation: bool, delete_workspace: bool = False,
     ) -> None:
         """Delete the claimed transaction's resources, then remove only its claimed metadata version."""
         workspace = await self._workspaces.binding_for(record)
@@ -388,7 +424,8 @@ class SandboxService:
             expected_transaction_id=record.transaction_id,
             **({"expected_workspace": workspace} if workspace is not None else {}),
         )
-        await remove_metadata(self._store, record)
+        # Only a rescan started after the worker settled can release its charge.
+        await remove_metadata(self._store, record, release_reservation=release_reservation)
 
     async def reap_expired_once(self, limit: int = 100) -> SandboxReapResult:
         """Process one bounded round of expiration and deletion retries."""
@@ -424,7 +461,8 @@ class SandboxService:
         except Exception:  # noqa: BLE001
             return SandboxReapItem(sandbox_id, "failed", "sandbox_metadata_unavailable")
         try:
-            await self._delete_record(deleting)
+            release = await self._deletion_can_release(deleting)
+            await self._delete_record(deleting, release_reservation=release)
         except Exception as error:  # noqa: BLE001
             return SandboxReapItem(sandbox_id, "failed", _reap_failure_reason(error))
         return SandboxReapItem(sandbox_id, "succeeded", "deleted")

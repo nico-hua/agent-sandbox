@@ -48,6 +48,17 @@ def _parse_bool(value: str) -> bool:
     return {"true": True, "false": False}[value.strip().lower()]
 
 
+def _parse_budget(value: str) -> int:
+    """Require an explicit positive decimal integer for enabled budget dimensions."""
+    value = value.strip()
+    if not value.isascii() or not value.isdecimal():
+        raise ValueError("expected a positive integer")
+    amount = int(value)
+    if amount <= 0:
+        raise ValueError("expected a positive integer")
+    return amount
+
+
 def _parse_environments(value: str) -> Mapping[str, str]:
     """Read a JSON object and leave image policy checks to the runtime."""
     images = json.loads(value)
@@ -71,6 +82,10 @@ class ControlPlaneSettings:
     pending_recovery_batch_limit: int = field(default=100, metadata={"parse": int})
     max_concurrent_creates: int = field(default=DEFAULT_MAX_CONCURRENT_CREATES, metadata={"parse": int})
     max_instances: int = field(default=DEFAULT_MAX_INSTANCES, metadata={"parse": int})
+    budget_cpu_millis: int | None = field(default=None, metadata={"parse": _parse_budget})
+    budget_memory_mib: int | None = field(default=None, metadata={"parse": _parse_budget})
+    budget_pids: int | None = field(default=None, metadata={"parse": _parse_budget})
+    budget_containers: int | None = field(default=None, metadata={"parse": _parse_budget})
     additional_environments: Mapping[str, str] | None = field(default=None, metadata={"parse": _parse_environments})
     api_key: object = field(default=UNSET_API_KEY, repr=False)
     auth_enabled: bool = field(default=False, metadata={"parse": _parse_bool})
@@ -96,7 +111,7 @@ class ControlPlaneSettings:
 
     @classmethod
     def from_env(cls) -> ControlPlaneSettings:
-        """Read the local .env file and fill missing or blank values with defaults."""
+        """Read trusted file settings, requiring a value for every explicit budget."""
         try:
             with ENV_FILE.open(encoding="utf-8-sig") as stream:
                 file_values = dotenv_values(stream=stream, interpolate=False)
@@ -106,8 +121,10 @@ class ControlPlaneSettings:
         values = {}
         for option in fields(cls):
             variable = ENV_PREFIX + option.name.upper()
-            raw = file_values.get(variable)
-            if raw is None or not raw.strip():
+            if variable not in file_values:
+                continue
+            raw = file_values[variable] or ""
+            if not raw.strip() and not option.name.startswith("budget_"):
                 continue
             try:
                 if option.name == "database_path":

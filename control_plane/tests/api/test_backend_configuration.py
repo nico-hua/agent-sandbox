@@ -11,6 +11,7 @@ import pytest
 from control_plane.app import create_app
 from control_plane.config import settings as config
 from control_plane.runtime.docker.docker_runtime import DockerRuntime
+from control_plane.tests.http_assertions import assert_failure
 
 
 @pytest.mark.anyio
@@ -179,3 +180,49 @@ def test_instance_auth_uses_trusted_dotenv_only(monkeypatch, tmp_path, raw, enab
     monkeypatch.setattr(config, "ENV_FILE", env_file)
     monkeypatch.setenv("AGENT_SANDBOX_INSTANCE_AUTH_ENABLED", "false")
     assert config.ControlPlaneSettings.from_env().instance_auth_enabled is enabled
+
+
+@pytest.mark.parametrize("dimension", ["cpu_millis", "memory_mib", "pids", "containers"])
+def test_resource_budget_dimensions_are_independently_optional(monkeypatch, tmp_path, dimension):
+    """Each enabled budget comes from its own setting while the others remain unlimited."""
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"AGENT_SANDBOX_BUDGET_{dimension.upper()}=123\n", encoding="utf-8")
+    monkeypatch.setattr(config, "ENV_FILE", env_file)
+    settings = config.ControlPlaneSettings.from_env()
+    for name in ("cpu_millis", "memory_mib", "pids", "containers"):
+        assert getattr(settings, f"budget_{name}") == (123 if name == dimension else None)
+
+
+@pytest.mark.parametrize("value", ["", " ", "0", "-1", "2.5", "abc", "true", "1_0", None])
+def test_invalid_resource_budget_prevents_assembly(monkeypatch, tmp_path, value):
+    """Even a bare or empty budget setting is explicit and must be rejected."""
+    variable = "AGENT_SANDBOX_BUDGET_MEMORY_MIB"
+    env_file = tmp_path / ".env"
+    env_file.write_text(variable if value is None else f"{variable}={value}", encoding="utf-8")
+    monkeypatch.setattr(config, "ENV_FILE", env_file)
+    with pytest.raises(ValueError, match=f"^invalid {variable}$"):
+        config.ControlPlaneSettings.from_env()
+
+
+@pytest.mark.anyio
+async def test_configured_container_budget_rejects_before_docker(monkeypatch, tmp_path):
+    """The public factory passes trusted budgets through to admission on the HTTP path."""
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"AGENT_SANDBOX_DATABASE_PATH={tmp_path / 'lifecycle.sqlite3'}\n"
+        "AGENT_SANDBOX_REAPER_ENABLED=false\n"
+        "AGENT_SANDBOX_BUDGET_CONTAINERS=1\n", encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "ENV_FILE", env_file)
+    app = create_app()
+
+    async def forbidden_create(spec):
+        """A rejected request cannot reach the Docker adapter."""
+        pytest.fail("Runtime.create called for an over-budget request")
+
+    monkeypatch.setattr(app.state.runtime, "create", forbidden_create)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post("/v1/sandboxes")
+    assert response.status_code == 429
+    assert_failure(response, "sandbox resource budget exceeded")

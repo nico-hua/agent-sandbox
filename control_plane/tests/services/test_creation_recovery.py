@@ -25,6 +25,34 @@ from control_plane.tests.runtime.fakes import RecordingClient
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("stage", ["open_client", "check_images"])
+async def test_read_only_docker_failure_allows_exact_delete_after_reconnect(tmp_path, stage):
+    """Failure before any create call leaves a retryable, fully reserved pending row."""
+    from control_plane.domain.resources import ResourceBudget
+    from control_plane.storage.sqlite.sqlite_store import SQLiteLifecycleStore
+
+    client = RecordingClient()
+    if stage == "check_images":
+        client.images.error = DockerException("offline")
+
+    def factory():
+        """Fail during client construction or return the image-query test client."""
+        if stage == "open_client":
+            raise DockerException("offline")
+        return client
+
+    store = SQLiteLifecycleStore(tmp_path / "db")
+    await store.initialize()
+    budget = ResourceBudget(containers=2)
+    service = SandboxService(DockerRuntime(factory), store, resource_budget=budget)
+    with pytest.raises(SandboxCreateUncertain) as failure:
+        await service.create()
+    retry = SandboxService(FakeRuntime(), store, resource_budget=budget)
+    await retry.delete(failure.value.sandbox_id)
+    await retry.create()
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("state", list(CreationResourceState))
 async def test_create_uses_resource_state_even_for_legacy_error_type(
     state: CreationResourceState,

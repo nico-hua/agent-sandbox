@@ -47,7 +47,7 @@ docs/              文档导航、设计、协议、运行手册和进度
 | `runtime/docker/{endpoint,egress}.py` | 入口代理和出站代理校验，供查询和暂停流程共用 |
 | `runtime/docker/{lifecycle,workspaces}.py` | 原容器暂停、恢复、删除和独立卷操作 |
 | `storage/base.py`、`storage/sqlite/sqlite_store.py` | 存储协议与错误，以及保留跨实体事务的 SQLite Store |
-| `storage/sqlite/{schema,run_lock}.py` | v7 初始化与结构校验、同库系统独占锁 |
+| `storage/sqlite/{schema,run_lock}.py` | v8 初始化与结构校验、同库系统独占锁 |
 | `common/async_tasks.py` | 关键任务等待、重复取消和实际结果收尾 |
 
 测试按入口与组件分目录，共享夹具集中在 `conftest.py`、`fakes.py`、Runtime/Storage fakes 和集成 helpers。这些测试导入真实契约与测试夹具，隔离集成使用临时数据库和原资源 ID/完整标签清理。

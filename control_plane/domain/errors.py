@@ -29,6 +29,8 @@ class CreationFailureInfo:
     phase: str
     resource_state: CreationResourceState
     cleanup_issues: tuple[CleanupIssue, ...] = ()
+    # All submitted creates have returned an identity, or no create was submitted.
+    submissions_settled: bool = False
 
 
 class SandboxError(RuntimeError):
@@ -39,6 +41,10 @@ class SandboxError(RuntimeError):
 
 class SandboxInstanceLimitExceeded(SandboxError):
     """Reject pending insertion when the persistent instance registry is full."""
+
+
+class SandboxResourceBudgetExceeded(SandboxError):
+    """Reject a reservation that cannot fit within the configured database budget."""
 
 
 class SandboxCreateCapacityExceeded(SandboxError):

@@ -266,7 +266,7 @@ async def test_resource_mapping_is_per_instance_and_proxy_stays_fixed():
     ]
     assert proxies[0] == proxies[1]
     assert (proxies[0]["nano_cpus"], proxies[0]["mem_limit"], proxies[0]["memswap_limit"]) == (
-        500_000_000, "64m", "64m",
+        500_000_000, 67_108_864, 67_108_864,
     )
     for config in configs:
         assert config["pids_limit"] == 64 and config["cap_drop"] == ["ALL"]

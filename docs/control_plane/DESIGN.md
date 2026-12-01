@@ -6,7 +6,7 @@
 
 `control_plane/` 是运行在 WSL 宿主侧的独立 Python/FastAPI 进程，与容器中的 Go Agent 分离。当前提供 Docker 生命周期与就绪探测、受约束规格及可选精确域名出口创建、状态和动态入口查询、受控 HTTP 服务入口交付、实例主动就绪检查、显式续期、手动删除及到期自动回收。命令、文件和 SSE 由 [Sandbox Agent API](../sandbox_agent/API.md) 提供；Control 只核验并交付入口，不转发这些调用或应用 HTTP 数据。
 
-Control 仅管理带有完整归属标记的实例资源。当前运行前提是单进程、单 worker，SQLite 控制面通过系统文件锁限制同一数据库只能运行一个应用实例。单管理员 Bearer 认证可在 `.env` 中启用。控制面没有多租户授权、审计、公开回收或 pending 恢复 API、自动续期客户端、整机资源预算或容量准入保证。完整 pending 实例可受控确认，默认关闭启动恢复。它是本机开发控制面，不能据此宣称具有完整平台能力或已经验证的安全隔离能力。
+Control 仅管理带有完整归属标记的实例资源。当前运行前提是单进程、单 worker，SQLite 控制面通过系统文件锁限制同一数据库只能运行一个应用实例。单管理员 Bearer 认证可在 `.env` 中启用。控制面没有多租户授权、审计、公开回收或 pending 恢复 API、自动续期客户端或跨数据库资源调度。完整 pending 实例可受控确认，默认关闭启动恢复。它是本机开发控制面，不能据此宣称具有完整平台能力或已经验证的安全隔离能力。
 
 ## 进程与信任边界
 
@@ -36,7 +36,7 @@ HTTP 层负责请求解析、认证、响应和错误映射，通过 `SandboxSer
 
 `SandboxQueries` 核对运行时观察与 SQLite 元数据的身份，并合并期限或探测 Agent 就绪。`EndpointAccess` 在核验原事务和代理凭据摘要后交付入口。`WorkspaceService` 编排独立卷操作，SQLite Store 在同一连接和事务内更新实例、凭据及占用。`SandboxMaintenance` 调度回收与启动时受控 pending 恢复，过期删除通过 `SandboxService` 的实例锁和认领流程执行。启动恢复在接收请求前运行，通过原版本 CAS 确认 pending。
 
-启动顺序为管理员 key 核验、取得 RunLock、初始化 v7、可选的单批 pending 恢复、启动回收、接收 HTTP。关闭时等待回收的当前候选收尾，再释放锁。根 `/readyz` 只执行只读 Docker `ping()`；ping transport timeout 为 0.5 秒，其他 Docker 操作为 5 秒。根就绪与实例只读查询配置各自独立的默认 1 秒等待预算。同步客户端在各自线程内创建与关闭，等待预算可能包含收尾耗时。
+启动顺序为管理员 key 核验、取得 RunLock、初始化或核验 v8、可选的单批 pending 恢复、启动回收、接收 HTTP。关闭时等待回收的当前候选收尾，再释放锁。根 `/readyz` 只执行只读 Docker `ping()`；ping transport timeout 为 0.5 秒，其他 Docker 操作为 5 秒。根就绪与实例只读查询配置各自独立的默认 1 秒等待预算。同步客户端在各自线程内创建与关闭，等待预算可能包含收尾耗时。
 
 ### SQLite 单实例运行保护
 
@@ -92,7 +92,7 @@ proxy 通过 `port_bindings={8080: ("127.0.0.1", None)}` 请求 Docker 分配动
 
 `memswap_limit` 与 `mem_limit` 相同，表示不提供额外 swap 额度。两容器 `/tmp` 都使用 `rw,nosuid,nodev,mode=1777`，并设置上述大小上限。
 
-领域模型使用整数 `cpu_millis` 和 `memory_mib`，仅在 Docker 后端映射为 `nano_cpus = cpu_millis × 1_000_000` 及 `mem_limit = memswap_limit = memory_mib × 1024 × 1024` 字节。默认实际限制保持 1 CPU、256 MiB、无额外 swap。资源上限不表示预留或全局容量保证；不提供整机预算、容量准入或运行中资源调整。SQLite 不新增资源字段，查询响应不返回资源配置。
+领域模型使用整数 `cpu_millis` 和 `memory_mib`，仅在 Docker 后端映射为 `nano_cpus = cpu_millis × 1_000_000` 及 `mem_limit = memswap_limit = memory_mib × 1024 × 1024` 字节。默认实际限制保持 1 CPU、256 MiB、无额外 swap。主容器、入口和可选出口的角色规格同时用于构造 Docker 参数和计算同库预算。SQLite 按原创建事务保存总成本，容器运行时使用率独立于该成本。
 
 [Agent Dockerfile](../../sandbox_agent/Dockerfile) 仅从 `sandbox_agent/` 构建上下文复制 Go 服务，使用非 root 用户和镜像 HEALTHCHECK。[入口代理 Dockerfile](../../ingress_proxy/Dockerfile) 打包动态入口认证模板和启动脚本，以 nginx 用户在私有 tmpfs 生成受限配置；不修改只读根文件系统。健康检查通过精确匿名 GET /healthz 访问内部 Agent。
 
@@ -150,7 +150,7 @@ io.agent-sandbox.expires-at=<RFC 3339 UTC expires_at>
 
 ### SQLite schema 与状态
 
-默认存储为 `control_plane/.local/lifecycle.sqlite3`。schema **7** 包含生命周期、凭据、独立工作区及其唯一占用。初始化只支持空新库与经结构核验的同版本库。
+默认存储为 `control_plane/.local/lifecycle.sqlite3`。schema **8** 包含生命周期、凭据、独立工作区及其唯一占用，以及按实例和原事务独立保存的资源预留。初始化支持空新库和经核验的同版本库。
 
 记录包含不可变的 `sandbox_id`、`transaction_id`、`created_at`，以及可更新的 `expires_at`、`management_state` 和从 0 开始的 `version`。时间存储和比较使用整数 UTC 微秒，避免浮点时间戳或字符串排序损失精度。更新期限、状态迁移和删除均核对事务 ID 与预期版本；成功更新或状态迁移递增版本，已经处于 `deleting` 的精确版本重试保持原版本。旧版本不能覆盖新值，也不能通过刷新版本接管替代记录。
 
@@ -178,7 +178,7 @@ SQLite 与 Docker 没有跨系统原子事务。SQL 回滚不能撤销 Docker �
 
 查询、健康、endpoint、续期、删除和回收不受创建额度限制。生产装配为一个应用持有一个 Service，不使用全局计数、跨线程锁或分布式协调；不同 Service 的额度独立。创建并发准入不限制已创建实例数、不预留资源、不限制请求速率，也不提供整机容量保证或跨应用、进程、worker 的总量约束。
 
-创建参数的默认值、范围和严格类型规则集中在 领域模型：环境名默认 basic，必须是匹配 `[a-z][a-z0-9-]{0,31}` 的精确 ASCII 字符串；模型只检查语法，Service 在创建准入前检查实际注册集合，领域模型不包含镜像地址；TTL 默认 1800、范围 1～86400 秒；CPU 默认 1000、范围 100～2000 毫核；内存默认 256、范围 128～2048 MiB。Service 直接调用同样校验。API 不接受任意 Docker 参数，非法配置返回 400，实际体积超限返回 413，两者均无生命周期写入或 Runtime 调用。环境和资源配置只用于创建传递，不增加 SQLite 字段或创建/查询/endpoint 响应字段；续期不调额或换环境，pending 确认恢复不重置初始期限。CPU/内存限制是单实例上限，不是预留或全局容量保证，尚无整机预算或动态调额。
+创建参数的默认值、范围和严格类型规则集中在 领域模型：环境名默认 basic，必须是匹配 `[a-z][a-z0-9-]{0,31}` 的精确 ASCII 字符串；模型只检查语法，Service 在创建准入前检查实际注册集合，领域模型不包含镜像地址；TTL 默认 1800、范围 1～86400 秒；CPU 默认 1000、范围 100～2000 毫核；内存默认 256、范围 128～2048 MiB。Service 直接调用同样校验。API 不接受任意 Docker 参数，非法配置返回 400，实际体积超限返回 413，两者均无生命周期写入或 Runtime 调用。准入将各角色上限合计后持久化。续期沿用原环境和额度，pending 确认恢复沿用原期限和预留。
 
 ### 受管实例总量
 
@@ -188,7 +188,7 @@ SQLite 与 Docker 没有跨系统原子事务。SQL 回滚不能撤销 Docker �
 
 Store 以独立 `LifecycleInstanceLimitExceeded` 表示预期的满额结果，Service 映射为 `SandboxInstanceLimitExceeded`，HTTP 固定 429 `sandbox_instance_limit_exceeded`；不被元数据不可用或工作区冲突分支吞掉。SQLite busy、损坏和 I/O 错误保留原元数据错误。被取消的等待若最终确认未获名额，则按原取消语义结束，不清理其他事务。
 
-重建应用从已有记录自然恢复；降低上限只阻止创建，不驱逐实例，也不限制查询、续期、暂停／恢复、删除和回收。独立工作区、保留卷、无记录遗留和其他数据库不在计数范围；仍无整机 CPU/内存预算、磁盘配额、租户配额或分布式调度。实例总量按现有生命周期记录计数。
+重建应用从已有记录自然恢复；降低上限只阻止创建，不驱逐实例，也不限制查询、续期、暂停／恢复、删除和回收。独立工作区、保留卷、无记录遗留和其他数据库不在计数范围；资源预算单独按原创建事务计数，包含生命周期记录消失后仍待确认清理的预留。
 
 ### 可信自定义环境注册
 
@@ -262,7 +262,7 @@ endpoint 查询由 Service 合并 Runtime 入口事实与 SQLite 的同实例／
 
 ### 实例执行入口凭据
 
-控制面从 `.env` 读取 `AGENT_SANDBOX_INSTANCE_AUTH_ENABLED`，默认开启，只控制后续创建的实例。关闭时显式标记原事务的 Docker 资源和代理启动模式，不生成或保存 Token。入口交付和 pending 恢复按原身份、代理镜像能力、实际启动配置与 SQLite 凭据核验两种模式。缺少凭据本身不能证明入口是匿名的。原 v7 数据库继续使用。
+控制面从 `.env` 读取 `AGENT_SANDBOX_INSTANCE_AUTH_ENABLED`，默认开启，只控制后续创建的实例。关闭时显式标记原事务的 Docker 资源和代理启动模式，不生成或保存 Token。入口交付和 pending 恢复按原身份、代理镜像能力、实际启动配置与 SQLite 凭据核验两种模式。缺少凭据本身不能证明入口是匿名的。
 
 `endpoint_credentials` 独立表保存 sandbox ID、事务 ID 和随机 Access Token，与 pending 和可选工作区占用原子提交。CAS 删除生命周期记录时，同一事务级联删除凭据；创建／补偿／删除结果不明时沿现有规则保留恢复依据。普通记录、模型 repr、日志和诊断不含明文。
 
@@ -389,7 +389,7 @@ Docker 低层 create 响应返回后，先记录资源精确 ID，再进行可�
 
 ## 运行与验证
 
-镜像、启动、数据库升级、验证命令和环境限制见 [运行手册](RUNBOOK.md)。
+镜像、启动、数据库初始化、验证命令和环境限制见 [运行手册](RUNBOOK.md)。
 
 ## 常见问题与恢复边界
 
@@ -419,13 +419,13 @@ Docker 低层 create 响应返回后，先记录资源精确 ID，再进行可�
 
 显式工作区是独立对象，不属于实例创建事务自有资源。Service 经 Runtime 固定所选环境镜像 ID，写入 pending 工作区身份，再初始化卷并确认 available；失败与取消结果不明时保留身份用于诊断，不猜测或接管未知卷。创建令牌、精确卷名和镜像 ID 持久化，公开 API 只提供 ID、状态、持有者和创建时间。
 
-schema 7 通过 `lifecycle_records.workspace_id` 的可空外键和唯一约束表达独立工作区占用。在同一个读事务中关联 `workspaces` 重建 `WorkspaceBinding`。工作区身份和占用期间的版本由触发器保护。占用实例的 pending 写入与工作区版本递增共享一个 `BEGIN IMMEDIATE` 事务。删除时以原实例事务和版本核验持有者，并将删除实例记录与递增工作区版本一起提交。创建失败、取消、删除失败、pending 核验和控制面重启仍通过实际生命周期记录保留占用。
+schema 8 通过 `lifecycle_records.workspace_id` 的可空外键和唯一约束表达独立工作区占用。在同一个读事务中关联 `workspaces` 重建 `WorkspaceBinding`。工作区身份和占用期间的版本由触发器保护。占用实例的 pending 写入与工作区版本递增共享一个 `BEGIN IMMEDIATE` 事务。删除时以原实例事务和版本核验持有者，并将删除实例记录与递增工作区版本一起提交。创建失败、取消、删除失败、pending 核验和控制面重启仍通过实际生命周期记录保留占用。
 
 同一 Service 的每实例锁覆盖显式绑定的创建关键阶段与删除，避免 pending 创建仍在进行时被误当作空实例回收。Runtime 的 expected_workspace 独立于生命周期版本，绑定即使主容器已不存在也必须核验。查询、续期、暂停/恢复、pending 核验及恢复比对数据库绑定与实际挂载，不能只凭卷名或容器健康判断可用。
 
 Runtime 查询携带内部不可变绑定，Service 将实际创建令牌、镜像、卷名和持有事务与数据库比较，相关字段不新增为 HTTP 响应。资源完整性与删除归属分开：工作区缺失时查询和恢复不能宣称正常，但实例删除可在确认准确卷名不存在后继续清理合法残留；存在同名外来卷或标签冲突时仍拒绝操作，不重建缺失卷。
 
-工作区列表经 `SandboxService`、`WorkspaceService` 和 `LifecycleStore` 分页读取 SQLite。查询将工作区与持有它的实例记录按 `workspace_id` 关联，以创建时间和工作区 ID 作为游标位置。列表只取公开字段，单页内的状态和占用关系来自同一次读取。沿用的 v7 schema 没有按工作区创建时间和 ID 排序的复合索引，SQLite 可能扫描并排序工作区记录。`limit` 限制每次取回的行数。按 ID 查询详情时才调用 Runtime 核验实际卷。[工作区列表 API](API.md#12-列出全部独立工作区)
+工作区列表经 `SandboxService`、`WorkspaceService` 和 `LifecycleStore` 分页读取 SQLite。查询将工作区与持有它的实例记录按 `workspace_id` 关联，以创建时间和工作区 ID 作为游标位置。列表只取公开字段，单页内的状态和占用关系来自同一次读取。工作区表没有按工作区创建时间和 ID 排序的复合索引，SQLite 可能扫描并排序工作区记录。`limit` 限制每次取回的行数。按 ID 查询详情时才调用 Runtime 核验实际卷。[工作区列表 API](API.md#12-列出全部独立工作区)
 
 工作区删除先持久化认领为 deleting，再核验精确身份、空占用及实际无容器引用，普通删除并确认消失后才清理元数据。失败保留 deleting 可重试；pending 不自动接管。显式绑定的实例不能使用 delete_workspace=true，默认删除及回收只释放占用，数据永久删除必须独立调用工作区接口。私有卷路径与历史残卷保持原策略，不自动导入、迁移内容或复用。
 

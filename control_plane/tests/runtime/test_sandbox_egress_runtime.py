@@ -21,7 +21,8 @@ from control_plane.domain.errors import (
     SandboxEndpointUnavailable,
     SandboxQueryFailed,
 )
-from control_plane.domain.sandbox import SandboxLifecycleRecord, SandboxNetwork, SandboxSpec
+from control_plane.domain.resources import ResourceCost, creation_cost
+from control_plane.domain.sandbox import SandboxLifecycleRecord, SandboxNetwork, SandboxResources, SandboxSpec
 from control_plane.services.sandbox_service import SandboxService
 from control_plane.storage.sqlite.sqlite_store import SQLiteLifecycleStore
 from control_plane.runtime.docker.docker_runtime import DockerRuntime
@@ -397,3 +398,22 @@ async def test_backend_decoder_errors_are_not_network_marker_conflicts(failure: 
     )
     assert result.classification == "unavailable" and result.reason == "docker_unavailable"
     assert not client.state.mutations() and client.close_calls == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("domains", "expected"), [
+    ((), (1234, 385, 96, 2)),
+    (("example.com",), (1734, 513, 128, 3)),
+])
+async def test_creation_cost_matches_container_configuration(domains, expected):
+    """Reserve exactly the limits sent to Docker for each container in the selected policy."""
+    spec = replace(make_spec(), resources=SandboxResources(734, 321), network=SandboxNetwork(domains))
+    client = EgressCreationClient(spec)
+    await DockerRuntime(lambda: client).create(spec)
+    hosts = [call["host_config"] for call in client.containers.create_calls]
+    reserved = creation_cost(spec.resources, spec.network)
+    assert reserved == ResourceCost(*expected)
+    assert reserved.cpu_millis * 1_000_000 == sum(host["nano_cpus"] for host in hosts)
+    assert reserved.memory_mib * 1024**2 == sum(host["mem_limit"] for host in hosts)
+    assert reserved.pids == sum(host["pids_limit"] for host in hosts)
+    assert reserved.containers == len(hosts)

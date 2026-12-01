@@ -164,7 +164,7 @@ SQLite 与 Docker 没有跨系统原子事务。异步调用被取消也不代�
 
 - 宿主侧控制面和 Docker daemon 拥有资源管理权限，Docker socket 只由控制面访问，不挂载给入口代理、sandbox 或出口代理任务。
 - 动态 sandbox 只接入专属 internal 网络，不发布宿主端口；Nginx 通过双网连接提供 loopback 动态入口。入口代理不承担出口白名单策略。
-- Sandbox 采用非 root、只读根文件系统、有限 CPU/内存/PID、受限 tmpfs、drop ALL capabilities 和 no-new-privileges；workspace 是显式可写挂载。资源上限不代表全局容量预留。
+- Sandbox 采用非 root、只读根文件系统、有限 CPU/内存/PID、受限 tmpfs、drop ALL capabilities 和 no-new-privileges；workspace 是显式可写挂载。同库创建准入按主容器和所需代理的配置上限持久预留。
 - Agent 与用户进程同用户运行，文件 API 的 workspace 路径约束不限制命令本身。现有进程组取消不覆盖逃离原组的后代，也不保证持有管道的后代全部被回收。
 - 当前控制面使用单管理员 Bearer key，仅精确 `GET /healthz` 匿名；新动态执行入口默认要求独立实例 Token，创建时由可信配置 `AGENT_SANDBOX_INSTANCE_AUTH_ENABLED` 决定，代理移除认证头后转发；管理 key 不传给 Agent 或用户进程。旧实例未改造，容器内部 Agent 仍无权限分离。尚无多租户授权和审计，只用于可信本机开发。域名标签、Docker 标签和进程锁分别服务于策略、归属和运行互斥，不能替代认证或完整隔离。
 
@@ -177,6 +177,6 @@ SQLite 与 Docker 没有跨系统原子事务。异步调用被取消也不代�
 
 ## 独立显式工作区
 
-控制面通过 `/v1/workspaces` 管理独立工作区，由 API → SandboxService → Runtime/Store 协调。SQLite schema 7 保存实例凭据、独立卷身份和镜像 ID。`lifecycle_records.workspace_id` 记录排他占用，实例 pending 写入和删除各自与工作区版本变更原子提交。
+控制面通过 `/v1/workspaces` 管理独立工作区，由 API → SandboxService → Runtime/Store 协调。SQLite schema 8 保存实例凭据、独立卷身份、镜像 ID 和创建事务的资源预留。`lifecycle_records.workspace_id` 记录排他占用，实例 pending 写入和删除各自与工作区版本变更原子提交。
 
 省略 workspace_id 的实例沿原私有卷链路；显式传入时使用独立卷，卷不属于实例自有资源或回滚清单。占用跨重启保留，删除实例和到期回收只释放占用，永久删除通过单独接口执行；旧私有卷不自动导入。工作区只保存文件，首次镜像 ID 和权限初始化固定，不能据此恢复进程、改变运行时、同时挂载多实例或承诺更强隔离。当前架构图的“专属五/六资源”描述适用于私有路径；显式路径的卷独立于实例生命周期。

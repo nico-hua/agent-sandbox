@@ -206,9 +206,9 @@ async def test_finished_creation_releases_one_slot_for_every_outcome(outcome: st
         harness.store.create = AsyncMock(side_effect=LifecycleStoreConflict("already_exists"))
         expected_error = errors.SandboxMetadataConflict
     elif outcome == "prewrite_late_commit":
-        async def write_then_fail(record, *, credential=None, max_instances=10):
+        async def write_then_fail(record, **options):
             """Lose the acknowledgement after the pending row has been committed."""
-            await original_write(record, credential=credential, max_instances=max_instances)
+            await original_write(record, **options)
             raise LifecycleStoreError()
         harness.store.create = write_then_fail
         expected_error = errors.SandboxMetadataUnavailable

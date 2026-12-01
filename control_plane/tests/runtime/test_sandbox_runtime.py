@@ -1015,7 +1015,7 @@ async def test_proxy_uses_dedicated_ingress_dynamic_loopback_and_safety_limits()
     assert proxy["networking_config"] == {"EndpointsConfig": {make_spec().ingress_network_name: {}}}
     host = proxy["host_config"]
     assert host == {
-        "init": True, "nano_cpus": 500_000_000, "mem_limit": "64m", "memswap_limit": "64m",
+        "init": True, "nano_cpus": 500_000_000, "mem_limit": 67_108_864, "memswap_limit": 67_108_864,
         "pids_limit": 32, "cap_drop": ["ALL"], "security_opt": ["no-new-privileges:true"],
         "read_only": True, "tmpfs": {"/tmp": "rw,nosuid,nodev,size=16m,mode=1777"},
         "network_mode": make_spec().ingress_network_name, "port_bindings": {8080: ("127.0.0.1", None)},

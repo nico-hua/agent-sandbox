@@ -53,7 +53,7 @@ uv run --locked uvicorn control_plane.app:app --app-dir .. --host 127.0.0.1 --po
 
 控制面从 `control_plane/.env` 读取启动配置。启用认证时，调用控制面的终端需要设置同一个 `AGENT_SANDBOX_API_KEY`。`.env` 已被 Git 忽略。详见 [认证与启动](docs/control_plane/DESIGN.md#控制面认证与启动配置)。
 
-默认数据库为 `control_plane/.local/lifecycle.sqlite3`，路径不随工作目录变化。启动持 RunLock 初始化空新库或核验已有的 schema 7 数据库。其他版本会阻止启动。详见 [数据库初始化](docs/control_plane/RUNBOOK.md#数据库初始化)。
+默认数据库为 `control_plane/.local/lifecycle.sqlite3`，路径不随工作目录变化。启动持 RunLock 初始化或核验 schema 8，版本不匹配时拒绝启动。可在同一数据库内按 CPU、内存、PID 和容器数独立配置创建预算。详见 [数据库初始化](docs/control_plane/RUNBOOK.md#数据库初始化)。
 
 ### 3. 创建并使用 sandbox
 
@@ -163,7 +163,7 @@ RUN_DOCKER_INTEGRATION=1 uv run --locked pytest -q -m docker_integration tests/i
 - Docker socket 仅供宿主侧控制面访问，不得将其或宿主凭证挂载进 sandbox。
 - 容器限制尚未构成经过完整验证的安全隔离，workspace 也没有磁盘配额。
 - Docker 与 SQLite 的部分失败仍可能需要重试或人工核验；SDK 暂不封装 SSE 和后台命令。
-- 同库受管实例默认最多 10 条记录（`max_instances`），创建并发默认 2；没有整机 CPU/内存预算或磁盘配额。
+- 同库受管实例默认最多 10 条记录（`max_instances`），创建并发默认 2。四项同库资源预算按需启用，保留卷的磁盘空间另行管理。
 - 周期回收以单进程、单 worker 为前提，没有多 worker 协调；未确认创建的记录和无记录旧资源不自动接管。
 
 ## 文档

@@ -40,7 +40,7 @@ scheme 不区分大小写，`Bearer` 后恰好一个普通空格；重复 header
 
 底层 Docker 异常、配置路径、数据库路径、SQL、环境变量和调用栈不会写入错误响应。针对单个实例的生命周期存储错误可在 `data.sandbox_id` 中提供诊断 ID，用于定位记录和重试；列表错误不附带实例 ID。已知异常及其子类按固定映射响应，不读取异常消息生成公开文案；未知异常对外返回固定的 500 `internal server error`。默认路由缺失返回 404，方法不匹配返回 405 并保留 `Allow`，框架参数校验返回 400。格式错误的实例或工作区 ID 在对应路由上返回 400。
 
-默认数据库为 `control_plane/.local/lifecycle.sqlite3`，可在 `.env` 中用 `AGENT_SANDBOX_DATABASE_PATH` 指定。认证配置通过后，lifespan 持 RunLock 初始化新库或核验 v7。不兼容的库或初始化失败会阻止启动。导入应用和装配不连接 Docker 或 SQLite。
+默认数据库为 `control_plane/.local/lifecycle.sqlite3`，可在 `.env` 中用 `AGENT_SANDBOX_DATABASE_PATH` 指定。认证配置通过后，lifespan 持 RunLock 初始化或核验 schema 8。不兼容的库或初始化失败会阻止启动。导入应用和装配不连接 Docker 或 SQLite。
 
 ## 响应协议迁移
 
@@ -159,7 +159,7 @@ Docker 暂时不可用不会阻止 Control 进程启动，`GET /healthz` 仍可�
 
 `network` 必须是对象且仅允许 `allow_domains`；省略 `network`、`network: {}` 或空数组均禁用出口代理。拒绝 `network: null`、`allow_domains: null`、非数组、非字符串成员和未知字段。域名与 Go Policy 使用相同规则：严格 ASCII DNS 标签、整体长度与标签长度受限，只允许字母数字及标签内部连字符；统一小写、允许单个末尾根点并去除，去重后排序。不 trim 空白、不做 Unicode/IDNA 转换，不接受 URL、端口、IP、通配符、空标签或下划线；白名单不包含子域名。32 条限制按规范化去重前的输入数量计算，非法请求在写 pending 前返回 400。
 
-创建 sandbox 和显式工作区的接口均有 4 KiB 请求体上限，按实际读取的字节计数。超过上限返回 413，文案为 `creation request body must not exceed 4096 bytes`。CPU 和内存是单实例使用上限，不是资源预留或整机容量保证。环境只能选择当前服务端注册的映射，不能指定镜像、基础镜像构建参数或 entrypoint；代理额度、实际 Docker 网络、权限及其他安全配置保持固定。
+创建 sandbox 和显式工作区的接口均有 4 KiB 请求体上限，按实际读取的字节计数。超过上限返回 413，文案为 `creation request body must not exceed 4096 bytes`。请求的 CPU 和内存决定主容器上限，控制面叠加代理成本核对同库预算。环境只能选择当前服务端注册的映射，不能指定镜像、基础镜像构建参数或 entrypoint；代理额度、实际 Docker 网络、权限及其他安全配置保持固定。
 
 请求示例：
 
@@ -218,7 +218,23 @@ Service 先插入 `pending`、版本为 0 的 SQLite 生命周期记录，再调
 
 不包含 `sandbox_id` 或 `Retry-After`，不排队或自动重试；绑定工作区的拒绝不改变占用、凭据或工作区版本。`pending`、`active`、`deleting` 都计数，包括旧无 Token 记录、暂停、停止和到期未完成清理的实例。创建成功不释放名额；只有按原身份和版本成功删除生命周期记录后才释放，明确回滚同理，未知结果和清理失败继续占用。重启从记录恢复计数，降低上限不驱逐已有实例。达到上限后仍可查询、续期、暂停／恢复、删除或回收；确认清理后数量低于上限即可再次创建。
 
-该限制只统计同一数据库内的受管记录，不计算独立工作区、保留的私有卷、无记录残留或其他数据库；不是 CPU/内存预算、磁盘配额、多租户配额或多 worker 调度。SQLite 锁定、损坏或 I/O 失败继续返回元数据错误，不伪装成满额。
+实例数上限统计同库生命周期记录。SQLite 锁定、损坏或 I/O 失败返回元数据错误。
+
+同库资源预算与实例数在同一 SQLite 写事务内检查。下表列出一次创建会预留的完整成本。
+
+| 角色 | CPU 毫核 | 内存 MiB | PID 数 | 容器数 |
+| --- | ---: | ---: | ---: | ---: |
+| 主容器 | 请求值，默认 1000 | 请求值，默认 256 | 64 | 1 |
+| 入口代理（必需） | 500 | 64 | 32 | 1 |
+| 出口代理（域名白名单非空） | 500 | 128 | 32 | 1 |
+
+对于每项已配置的预算，已有持久预留加上本次成本等于上限时允许创建。任一项超过上限，或存在成本未知的旧事务时，整个写事务回滚，Runtime 不执行创建。HTTP 响应为
+
+```json
+{"code":429,"message":"sandbox resource budget exceeded","data":null}
+```
+
+激活、暂停、续期和 pending 恢复沿用同一份预留。受控删除或补偿按原事务确认清理后释放。生命周期行已消失而 Docker 创建仍可能迟到时，预留继续计费。配置示例和预算查询见[运行手册](RUNBOOK.md#同库资源预算)。
 
 Docker 后端将 `basic`、`python`、`node` 分别映射到 `agent-sandbox-basic:dev`、`agent-sandbox-python:dev`、`agent-sandbox-node:dev`。创建预检所选主镜像和 `agent-sandbox-proxy:dev`；入口镜像必须同时声明认证和服务转发协议版本 1，并按预检实际镜像 ID 创建。仅在白名单非空时额外预检固定 `agent-sandbox-egress:dev`，并使用本轮取得的出口镜像 ID 创建，不要求其他环境镜像存在；主容器使用预检取得的镜像 ID，标签随后变化也不改变选择。缺失或能力不匹配的镜像返回 503 `sandbox image is unavailable`，按原失败证据补偿 pending，不拉取、不构建、不回退。
 
@@ -258,6 +274,8 @@ curl -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" -i -X DELETE "http://127.
 | ----------- | ------------------------------------------------------ | ------------------------------------------------------------- |
 | 400         | `invalid sandbox creation options`                   | JSON 语法或对象内容无效                                       |
 | 413         | `creation request body must not exceed 4096 bytes`   | 实际请求体超过 4096 字节                                      |
+| 429         | `sandbox resource budget exceeded` | 本次创建超过同库资源预算，或启用预算时存在未知成本 |
+| 429         | `sandbox instance limit exceeded` | 同库受管实例数已满 |
 | 429         | `sandbox creation capacity exceeded`                 | 正在处理的创建数量满额，立即拒绝且未分配 sandbox ID           |
 | 409         | `sandbox resource conflict`                          | 生成的资源与已有资源冲突                                      |
 | 503         | `sandbox image is unavailable`                       | 所选预制主镜像、入口镜像或已启用的出口镜像不存在              |
@@ -926,7 +944,7 @@ curl -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" -i -X DELETE \
 - 单管理员 key 与新动态实例 Token 分工不同；没有多租户授权、动态轮换或审计。旧入口未改造，容器内 Agent 未做权限分离，只能用于可信本机开发。
 - 创建允许 basic/python/node 环境及受约束的 CPU、内存和初始 TTL，缺省 basic、1800 秒；支持显式续期及周期或内部单轮回收，没有自动续期客户端或公开回收接口。
 - 预制环境基于 Alpine，不承诺任意 glibc 二进制、第三方依赖或完整开发工具链可用；任意镜像、动态 Agent 注入及其他发行版仍属后续方向。
-- CPU/内存限制仅为单实例上限；创建并发与同库实例总量分别限制；二者均不提供整机资源预算、容量预留或运行中动态调额。
+- 创建并发、同库实例总量与资源预算分别限制。运行中的实例沿用原创建成本。
 - Docker 标签保存初始生命周期信息，SQLite 保存可更新的生命周期记录；当前不通过 `container.update` 修改标签，不隐式同步或接管无记录旧实例。
 - SQLite 与 Docker 没有跨系统原子事务或自动故障恢复；数据库记录不证明实例存在，未确认创建的 `pending` 仍需核验或手动删除。续期与删除认领通过版本和状态保护，不提供跨进程互斥或 exactly-once 保证。
 - 入口支持本机 Agent HTTP 与实例内受约束端口的普通 HTTP 服务；服务端口限 1024～65535 且排除 8080，不支持任意上游地址、WebSocket、原始 TCP 或长期托管，也不保证网页前缀兼容。

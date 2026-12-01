@@ -1,18 +1,19 @@
 # 生命周期存储协作约束
 
-`base.py` 定义最小 `LifecycleStore` 协议及稳定存储错误。`sqlite/sqlite_store.py` 管理唯一的 SQLite Store 和连接生命周期，`sqlite/schema.py` 负责在 Store 提供的连接上初始化和核验 v7，`sqlite/run_lock.py` 管理本机文件锁。应用装配 SQLite 实现，服务依赖存储协议。Store 使用 Python 标准库，独立于 HTTP 和 Docker。禁止引入 ORM 或单独的工作区数据库。
+`base.py` 定义最小 `LifecycleStore` 协议及稳定存储错误。`sqlite/sqlite_store.py` 管理唯一的 SQLite Store 和连接生命周期，`sqlite/schema.py` 负责在 Store 提供的连接上初始化和核验 v8，`sqlite/run_lock.py` 管理本机文件锁。应用装配 SQLite 实现，服务依赖存储协议。Store 使用 Python 标准库，独立于 HTTP 和 Docker。禁止引入 ORM 或单独的工作区数据库。
 
 ## 身份、CAS 与事务
 
 - 时间统一为带时区 UTC，整数微秒存储。实例 ID、原事务和创建时间不可变。状态、期限及删除核对原事务和预期版本。记录从 pending、版本 0 开始，成功状态/期限更新递增版本，已经进入 deleting 的精确重试保留原版本。
-- 在同一 `BEGIN IMMEDIATE` 内检查所有生命周期记录总数，原子写入 pending、凭据与可选工作区占用。实例上限是严格整数 1～1024，默认 10。满额与存储故障分别报告。只有原记录安全删除才释放名额。
+- 在同一 `BEGIN IMMEDIATE` 内检查所有生命周期记录总数，检查已配置维度的预留总额，原子写入原事务预留、pending、凭据与可选工作区占用。实例上限是严格整数 1～1024，默认 10。满额与存储故障分别报告。只有原记录安全删除才释放名额。
+- `resource_reservations` 以实例 ID、原创建事务 ID 标识预留。生命周期清理前须读取创建是否收尾，避免一次过早的 Docker 删除释放迟到创建的额度。没有生命周期记录的预留仍可按原事务识别。创建结果未知时继续计费；确认清理后按原身份幂等释放。
 - `endpoint_credentials` 单独保存实例 Token，显式按实例 ID 和原事务读取。普通查询、列表和 repr 不含 Token。生命周期删除级联移除凭据。旧无凭据记录仍可查询和删除。
 - `lifecycle_records.workspace_id` 通过外键与唯一约束表示独立工作区的占用。工作区版本更新、实例 pending 写入与凭据共享一个事务，删除实例与递增工作区版本也共享一个事务。SQLite 触发器固定工作区身份和占用期间的版本，并保护当前持有者身份。工作区创建从 pending 开始，按原令牌及版本确认 available。独立删除要求空占用与原身份，失败保留 deleting。
 - 每个同步操作在自己的线程与连接内执行，使用参数化 SQL、外键及有限锁等待，所有路径提交或回滚并关闭连接。SQLite 事务内不等待 Docker。关键异步写入取消后仍须等待线程收尾，实际结果决定后续补偿。
 
 ## 初始化
 
-- 当前 schema 为 7。`initialize()` 只创建空新库或核验同版本完整 DDL 和外键。默认数据库为 `control_plane/.local/lifecycle.sqlite3`，不回退为空库或内存。Store 导入与构造不执行文件 I/O。
+- 当前 schema 为 8。`initialize()` 创建空新库，或核验已有库的完整 DDL 和外键。已有库版本不符时拒绝打开并保留原文件。默认数据库为 `control_plane/.local/lifecycle.sqlite3`，不回退为空库或内存。Store 导入与构造不执行文件 I/O。
 - 新建数据库以独占创建使用权限 `0600`，新建目录为 `0700`，遵循平台能力。版本或结构不兼容时拒绝启动并保留数据库内容。默认测试只使用临时文件。操作说明见 [数据库初始化](../../docs/control_plane/RUNBOOK.md#数据库初始化)。
 
 ## 启动、维护与 RunLock

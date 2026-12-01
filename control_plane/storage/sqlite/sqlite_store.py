@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from control_plane.domain.endpoint import SandboxAccessCredential
+from control_plane.domain.resources import ResourceBudget, ResourceCost
 from control_plane.domain.pagination import encode_list_cursor
 from control_plane.domain.sandbox import (
     SandboxLifecycleRecord,
@@ -29,11 +30,11 @@ from control_plane.domain.workspace import (
     validate_workspace_list_query,
 )
 from control_plane.storage.base import (
-    LifecycleInstanceLimitExceeded,
     LifecycleRecordNotFound,
     LifecycleStoreConflict,
     LifecycleStoreError,
 )
+from control_plane.storage.sqlite.reservations import reserve_capacity, settle_reservation
 from control_plane.storage.sqlite.run_lock import ensure_private_directory
 from control_plane.storage.sqlite.schema import (
     LIFECYCLE_COLUMNS,
@@ -129,12 +130,6 @@ def _validate_instance_limit(max_instances: int) -> None:
         raise ValueError("max_instances must be an integer between 1 and 1024")
 
 
-def _check_instance_capacity(connection: sqlite3.Connection, max_instances: int) -> None:
-    """Check every lifecycle row while the caller holds its BEGIN IMMEDIATE transaction."""
-    if connection.execute("SELECT COUNT(*) FROM lifecycle_records").fetchone()[0] >= max_instances:
-        raise LifecycleInstanceLimitExceeded()
-
-
 class SQLiteLifecycleStore:
     """Persist lifecycle records using independent connections confined to worker threads."""
 
@@ -162,7 +157,10 @@ class SQLiteLifecycleStore:
         """Explicitly initialize a compatible schema while preserving existing records."""
         await asyncio.to_thread(self._initialize_sync)
 
-    async def create(self, record: SandboxLifecycleRecord, *, credential: SandboxAccessCredential | None = None, max_instances: int = 10) -> None:
+    async def create(
+        self, record: SandboxLifecycleRecord, *, credential: SandboxAccessCredential | None = None,
+        max_instances: int = 10, cost: ResourceCost | None = None, budget: ResourceBudget = ResourceBudget(),
+    ) -> None:
         """Prewrite a pending identity within the strict total-instance bound."""
         if record.workspace_id is not None:
             raise ValueError("explicit workspaces require atomic acquisition")
@@ -172,7 +170,7 @@ class SQLiteLifecycleStore:
             raise ValueError("initial management_state must be pending")
         _validate_instance_limit(max_instances)
         _validate_credential(record, credential)
-        await asyncio.to_thread(self._create_sync, record, credential, max_instances)
+        await asyncio.to_thread(self._create_sync, record, credential, max_instances, cost, budget)
 
     async def list_sandboxes(self, *, limit: int = 20, cursor: str | None = None) -> SandboxListPage:
         """Validate the position before opening a thread-local read transaction."""
@@ -282,13 +280,54 @@ class SQLiteLifecycleStore:
             raise ValueError("limit must be a positive SQLite integer")
         return await asyncio.to_thread(self._list_sync, now_us, limit)
 
+    async def creation_in_progress(self, sandbox_id: str, transaction_id: str) -> bool:
+        """Snapshot creation settlement before Docker deletion can observe absence."""
+        _identity(sandbox_id, transaction_id)
+        return await asyncio.to_thread(self._creation_in_progress_sync, sandbox_id, transaction_id)
+
+    def _creation_in_progress_sync(self, sandbox_id: str, transaction_id: str) -> bool:
+        """Preserve charges if no ledger entry can establish a settled transaction."""
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT creating FROM resource_reservations WHERE sandbox_id = ? AND transaction_id = ?",
+                (sandbox_id, transaction_id),
+            ).fetchone()
+            return row is None or bool(row[0])
+
+    async def get_orphan_reservations(self, sandbox_id: str) -> list[tuple[str, bool]]:
+        """Read exact detached reservations, including those still awaiting their worker."""
+        _identity(sandbox_id)
+        return await asyncio.to_thread(self._get_orphan_reservations_sync, sandbox_id)
+
+    def _get_orphan_reservations_sync(self, sandbox_id: str) -> list[tuple[str, bool]]:
+        """Only return transactions that no longer own the current lifecycle row."""
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT r.transaction_id, r.creating FROM resource_reservations r WHERE r.sandbox_id = ? "
+                "AND NOT EXISTS (SELECT 1 FROM lifecycle_records l WHERE l.sandbox_id = r.sandbox_id "
+                "AND l.transaction_id = r.transaction_id) ORDER BY r.transaction_id", (sandbox_id,),
+            )
+            return [(row[0], bool(row[1])) for row in rows]
+
+    async def settle_creation(self, sandbox_id: str, transaction_id: str, *, cleaned: bool) -> None:
+        """Persist worker settlement and apply exact orphan cleanup evidence idempotently."""
+        _identity(sandbox_id, transaction_id)
+        await asyncio.to_thread(self._settle_creation_sync, sandbox_id, transaction_id, cleaned)
+
+    def _settle_creation_sync(self, sandbox_id: str, transaction_id: str, cleaned: bool) -> None:
+        """Commit settlement against the same snapshot as the matching lifecycle identity."""
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            settle_reservation(connection, sandbox_id, transaction_id, cleaned=cleaned)
+
     async def delete(
         self, sandbox_id: str, transaction_id: str, *, expected_version: int,
+        release_reservation: bool = True,
     ) -> None:
         """Delete guarded metadata, accepting an already absent record idempotently."""
         _identity(sandbox_id, transaction_id)
         _version(expected_version)
-        await asyncio.to_thread(self._delete_sync, sandbox_id, transaction_id, expected_version)
+        await asyncio.to_thread(self._delete_sync, sandbox_id, transaction_id, expected_version, release_reservation)
 
     @contextmanager
     def _connection(self, *, initializing: bool = False) -> Iterator[sqlite3.Connection]:
@@ -326,15 +365,16 @@ class SQLiteLifecycleStore:
         with self._connection(initializing=True) as connection:
             initialize_schema(connection)
 
-    def _create_sync(self, record: SandboxLifecycleRecord, credential: SandboxAccessCredential | None = None, max_instances: int = 10) -> None:
+    def _create_sync(
+        self, record: SandboxLifecycleRecord, credential: SandboxAccessCredential | None = None,
+        max_instances: int = 10, cost: ResourceCost | None = None, budget: ResourceBudget = ResourceBudget(),
+    ) -> None:
         """Serialize capacity check and pending/credential insertion without replacing identities."""
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if _load(connection, record.sandbox_id) is not None:
                 raise LifecycleStoreConflict("already_exists")
-            # Keep capacity, pending, credential and optional occupancy in the
-            # same serialized transaction; no reservation exists outside this row.
-            _check_instance_capacity(connection, max_instances)
+            reserve_capacity(connection, record, max_instances, cost, budget)
             connection.execute(
                 f"INSERT INTO lifecycle_records ({LIFECYCLE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (record.sandbox_id, record.transaction_id, _microseconds(record.created_at),
@@ -407,6 +447,8 @@ class SQLiteLifecycleStore:
             )
             if cursor.rowcount != 1:
                 raise LifecycleStoreConflict("version_conflict")
+            if target == "active":
+                settle_reservation(connection, sandbox_id, transaction_id, cleaned=False)
             return changed
 
     def _claim_expired_sync(
@@ -479,7 +521,9 @@ class SQLiteLifecycleStore:
             ).fetchall()
             return [_record(row) for row in rows]
 
-    def _delete_sync(self, sandbox_id: str, transaction_id: str, expected_version: int) -> None:
+    def _delete_sync(
+        self, sandbox_id: str, transaction_id: str, expected_version: int, release_reservation: bool = True,
+    ) -> None:
         """Delete by transaction/version, accepting absence without erasing a changed record."""
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -496,6 +540,13 @@ class SQLiteLifecycleStore:
             )
             if cursor.rowcount != 1:
                 raise LifecycleStoreConflict("version_conflict")
+            # A deleter that started before worker settlement needs the creator's
+            # independent cleanup evidence, even when the worker has since finished.
+            connection.execute(
+                "DELETE FROM resource_reservations WHERE sandbox_id = ? AND transaction_id = ? "
+                "AND creating = 0 AND (? OR cleanup_confirmed = 1)",
+                (sandbox_id, transaction_id, release_reservation),
+            )
             if current.workspace_id is not None:
                 # Removing the holder unfreezes the workspace within the same transaction.
                 connection.execute(
@@ -644,6 +695,7 @@ class SQLiteLifecycleStore:
     async def create_with_workspace(
         self, record: SandboxLifecycleRecord, binding: WorkspaceBinding, *, expected_workspace_version: int,
         credential: SandboxAccessCredential | None = None, max_instances: int = 10,
+        cost: ResourceCost | None = None, budget: ResourceBudget = ResourceBudget(),
     ) -> None:
         """Atomically prewrite a pending sandbox and acquire an available workspace."""
         _version(expected_workspace_version)
@@ -656,11 +708,15 @@ class SQLiteLifecycleStore:
             raise LifecycleStoreConflict("workspace_conflict")
         _validate_instance_limit(max_instances)
         _validate_credential(record, credential)
-        await asyncio.to_thread(self._create_with_workspace_sync, record, binding, expected_workspace_version, credential, max_instances)
+        await asyncio.to_thread(
+            self._create_with_workspace_sync, record, binding, expected_workspace_version,
+            credential, max_instances, cost, budget,
+        )
 
     def _create_with_workspace_sync(
         self, record: SandboxLifecycleRecord, binding: WorkspaceBinding, expected_version: int,
         credential: SandboxAccessCredential | None = None, max_instances: int = 10,
+        cost: ResourceCost | None = None, budget: ResourceBudget = ResourceBudget(),
     ) -> None:
         """Reserve workspace and lifecycle identities together, rolling back partial inserts."""
         with self._connection() as connection:
@@ -671,9 +727,7 @@ class SQLiteLifecycleStore:
                 raise LifecycleStoreConflict("workspace_conflict")
             if _load(connection, record.sandbox_id) is not None:
                 raise LifecycleStoreConflict("already_exists")
-            # Keep capacity, pending, credential and optional occupancy in the
-            # same serialized transaction; no reservation exists outside this row.
-            _check_instance_capacity(connection, max_instances)
+            reserve_capacity(connection, record, max_instances, cost, budget)
             # Advance the version before inserting the holder. Occupied rows are frozen.
             cursor = connection.execute(
                 "UPDATE workspaces SET version = version + 1 WHERE workspace_id = ? "

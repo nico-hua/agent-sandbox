@@ -1,4 +1,4 @@
-"""Verify bounded public workspace pages against temporary schema-v7 databases."""
+"""Verify bounded public workspace pages against temporary schema-v8 databases."""
 
 import base64
 import sqlite3

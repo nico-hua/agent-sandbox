@@ -25,6 +25,7 @@ from control_plane.domain.endpoint import (
 )
 from control_plane.domain.maintenance import SandboxResourceInspection
 from control_plane.domain.pagination import encode_list_cursor
+from control_plane.domain.resources import ResourceBudget, ResourceCost
 from control_plane.domain.sandbox import (
     SandboxLifecycleRecord,
     SandboxListPage,
@@ -38,6 +39,7 @@ from control_plane.domain.workspace import WorkspaceListPage, WorkspaceRecord, W
 from control_plane.runtime.base_runtime import AgentHealthProbe, SandboxRuntime
 from control_plane.storage.base import (
     LifecycleInstanceLimitExceeded,
+    LifecycleResourceBudgetExceeded,
     LifecycleStore,
     LifecycleStoreConflict,
     LifecycleStoreError,
@@ -82,13 +84,19 @@ class FakeLifecycleStore:
         self.records: dict[str, SandboxLifecycleRecord] = {}
         self.workspaces: dict[str, WorkspaceRecord] = {}
         self.credentials: dict[str, SandboxAccessCredential] = {}
+        self.reservations: dict[tuple[str, str], ResourceCost | None] = {}
+        self.creating: set[tuple[str, str]] = set()
+        self.cleaned: set[tuple[str, str]] = set()
         self.initialize_calls = 0
 
     async def initialize(self) -> None:
         """Record application startup initialization without changing stored records."""
         self.initialize_calls += 1
 
-    async def create(self, record: SandboxLifecycleRecord, *, credential: SandboxAccessCredential | None = None, max_instances: int = 10) -> None:
+    async def create(
+        self, record: SandboxLifecycleRecord, *, credential: SandboxAccessCredential | None = None,
+        max_instances: int = 10, cost: ResourceCost | None = None, budget: ResourceBudget = ResourceBudget(),
+    ) -> None:
         """Insert real test metadata while rejecting an already occupied identity."""
         if record.sandbox_id in self.records:
             raise LifecycleStoreConflict("already_exists")
@@ -96,6 +104,19 @@ class FakeLifecycleStore:
             raise LifecycleStoreConflict("transaction_mismatch")
         if len(self.records) >= max_instances:
             raise LifecycleInstanceLimitExceeded()
+        key = (record.sandbox_id, record.transaction_id)
+        if key in self.reservations:
+            raise LifecycleStoreConflict("already_exists")
+        if budget.enabled:
+            costs = [*self.reservations.values(), cost]
+            if None in costs or any(
+                sum(getattr(item, name) for item in costs) > limit
+                for name, limit in vars(budget).items() if limit is not None
+            ):
+                raise LifecycleResourceBudgetExceeded()
+        self.reservations[key] = cost
+        if cost is not None:
+            self.creating.add(key)
         self.records[record.sandbox_id] = record
         if credential is not None:
             self.credentials[record.sandbox_id] = credential
@@ -149,6 +170,7 @@ class FakeLifecycleStore:
             raise LifecycleStoreConflict("state_conflict")
         updated = replace(record, management_state="active", version=record.version + 1)
         self.records[sandbox_id] = updated
+        self.creating.discard((sandbox_id, transaction_id))
         return updated
 
     async def mark_deleting(
@@ -209,8 +231,32 @@ class FakeLifecycleStore:
             raise LifecycleStoreConflict("version_conflict")
         return record
 
+    async def creation_in_progress(self, sandbox_id: str, transaction_id: str) -> bool:
+        """Snapshot whether creation still has permission to produce resources."""
+        return (sandbox_id, transaction_id) in self.creating
+
+    async def get_orphan_reservations(self, sandbox_id: str) -> list[tuple[str, bool]]:
+        """Find reserved transactions whose lifecycle row has disappeared."""
+        record = self.records.get(sandbox_id)
+        return [
+            (txn, (sid, txn) in self.creating) for sid, txn in self.reservations
+            if sid == sandbox_id and (record is None or record.transaction_id != txn)
+        ]
+
+    async def settle_creation(self, sandbox_id: str, transaction_id: str, *, cleaned: bool) -> None:
+        """Retain an orphan until the original worker confirms its cleanup."""
+        key = (sandbox_id, transaction_id)
+        self.creating.discard(key)
+        record = self.records.get(sandbox_id)
+        if cleaned and key in self.reservations:
+            if record is None or record.transaction_id != transaction_id:
+                del self.reservations[key]
+                self.cleaned.discard(key)
+            else:
+                self.cleaned.add(key)
+
     async def delete(
-        self, sandbox_id: str, transaction_id: str, *, expected_version: int,
+        self, sandbox_id: str, transaction_id: str, *, expected_version: int, release_reservation: bool = True,
     ) -> None:
         """Match transaction and version before idempotently removing metadata."""
         record = self.records.get(sandbox_id)
@@ -222,6 +268,10 @@ class FakeLifecycleStore:
             raise LifecycleStoreConflict("version_conflict")
         del self.records[sandbox_id]
         self.credentials.pop(sandbox_id, None)
+        key = (sandbox_id, transaction_id)
+        if (release_reservation or key in self.cleaned) and key not in self.creating:
+            self.reservations.pop(key, None)
+            self.cleaned.discard(key)
 
 
 def _endpoint_for(specs: list[SandboxSpec], sandbox_id: str) -> SandboxEndpoint:
@@ -537,14 +587,14 @@ class FaultStore(SQLiteLifecycleStore):
         self.activation_entered = threading.Event()
         self.activation_release = threading.Event()
 
-    def _create_sync(self, record, credential=None, max_instances=10) -> None:
+    def _create_sync(self, record, credential=None, max_instances=10, cost=None, budget=ResourceBudget()) -> None:
         """Delay a real commit until released, then optionally fail before or after it."""
         if self.block_write:
             self.write_entered.set()
             assert self.write_release.wait(timeout=3), "write gate was not released"
         if self.fail_write:
             raise LifecycleStoreError()
-        super()._create_sync(record, credential, max_instances)
+        super()._create_sync(record, credential, max_instances, cost, budget)
         if self.fail_after_commit:
             raise LifecycleStoreError()
 
@@ -566,14 +616,14 @@ class FaultStore(SQLiteLifecycleStore):
             raise LifecycleStoreError()
         return result
 
-    def _delete_sync(self, sandbox_id: str, transaction_id: str, expected_version: int) -> None:
+    def _delete_sync(self, sandbox_id: str, transaction_id: str, expected_version: int, release_reservation=True) -> None:
         """Gate guarded real deletion and preserve the row when failure is enabled."""
         if self.block_delete:
             self.delete_entered.set()
             assert self.delete_release.wait(timeout=3), "delete gate was not released"
         if self.fail_delete:
             raise LifecycleStoreError()
-        super()._delete_sync(sandbox_id, transaction_id, expected_version)
+        super()._delete_sync(sandbox_id, transaction_id, expected_version, release_reservation)
 
 
 class ControlledRuntime(FakeRuntime):
@@ -804,14 +854,12 @@ class GatedWorkspaceStore(SQLiteLifecycleStore):
         self.activation_committed = asyncio.Event()
         self.activation_ack_release = asyncio.Event()
 
-    async def create_with_workspace(self, record, binding, *, expected_workspace_version, credential=None, max_instances=10):
+    async def create_with_workspace(self, record, binding, **options):
         """Hold before and after the actual atomic occupancy/pending transaction commits."""
         self.prewrite_entered.set()
         if self.block_prewrite:
             await self.prewrite_release.wait()
-        await super().create_with_workspace(
-            record, binding, expected_workspace_version=expected_workspace_version, credential=credential, max_instances=max_instances,
-        )
+        await super().create_with_workspace(record, binding, **options)
         self.prewrite_committed.set()
         if self.block_prewrite_ack:
             await self.prewrite_ack_release.wait()
@@ -829,11 +877,11 @@ class GatedWorkspaceStore(SQLiteLifecycleStore):
             raise LifecycleStoreError()
         return result
 
-    async def delete(self, sandbox_id, transaction_id, *, expected_version):
+    async def delete(self, sandbox_id, transaction_id, **options):
         """Fail before guarded metadata removal to leave a durable deletion retry."""
         if self.fail_delete:
             raise LifecycleStoreError()
-        await super().delete(sandbox_id, transaction_id, expected_version=expected_version)
+        await super().delete(sandbox_id, transaction_id, **options)
 
 
 RECOVERY_NOW = datetime(2026, 10, 21, 8, 0, 0, 123456, tzinfo=UTC)

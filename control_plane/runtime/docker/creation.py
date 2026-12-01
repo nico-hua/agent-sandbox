@@ -3,7 +3,7 @@
 import json
 import threading
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 import docker
@@ -25,6 +25,7 @@ from control_plane.domain.errors import (
     SandboxResourceConflict,
     WorkspaceError,
 )
+from control_plane.domain.resources import ResourceCost, container_costs
 from control_plane.domain.sandbox import ResourceKind, SandboxSpec, format_utc_datetime
 from control_plane.runtime.docker.client import DockerClient
 from control_plane.runtime.docker.images import (
@@ -79,6 +80,17 @@ def _cleanup_error_type(error: Exception) -> str:
     return "Exception"
 
 
+def _host_limits(cost: ResourceCost) -> dict[str, int]:
+    """Convert one role's reserved quantities to Docker host configuration units."""
+    memory_bytes = cost.memory_mib * 1024**2
+    return {
+        "nano_cpus": cost.cpu_millis * 1_000_000,
+        "mem_limit": memory_bytes,
+        "memswap_limit": memory_bytes,
+        "pids_limit": cost.pids,
+    }
+
+
 def _creation_labels(spec: SandboxSpec, role: ResourceKind) -> dict[str, str]:
     """Add precomputed initial lifecycle metadata to complete ownership labels."""
     labels = spec.labels_for(role)
@@ -124,17 +136,19 @@ class DockerCreationTransaction:
         if spec.instance_auth_enabled != (spec.access_token is not None):
             raise SandboxCreateFailed()
         selected_image = self._environment_images[spec.environment]
+        roles = container_costs(spec.resources, spec.network)
         try:
             client = self._client_factory()
         except Exception as error:
             unavailable = DockerUnavailable()
             unavailable.creation_failure = CreationFailureInfo(
-                "open_client", CreationResourceState.UNKNOWN,
+                "open_client", CreationResourceState.UNKNOWN, submissions_settled=True,
             )
             raise unavailable from error
 
         records: list[_ResourceRecord] = []
         primary_error: Exception | None = None
+        awaiting_create_id = False
         phase = "check_images"
         try:
             try:
@@ -159,7 +173,7 @@ class DockerCreationTransaction:
                 ):
                     raise SandboxImageUnavailable()
                 egress_image_id = None
-                if spec.network.allow_domains:
+                if "egress" in roles:
                     egress_image_id = client.images.get(EGRESS_IMAGE).id
                     if not isinstance(egress_image_id, str) or not egress_image_id:
                         raise SandboxImageUnavailable()
@@ -174,6 +188,7 @@ class DockerCreationTransaction:
                 ]:
                     network_labels = _creation_labels(spec, role)
                     phase = f"create_{role}"
+                    awaiting_create_id = True
                     network_response = client.api.create_network(
                         name,
                         driver="bridge",
@@ -184,6 +199,7 @@ class DockerCreationTransaction:
                     network_id = network_response.get("Id")
                     if not isinstance(network_id, str) or not network_id:
                         raise SandboxCleanupFailed(spec.sandbox_id)
+                    awaiting_create_id = False
                     records.append(_ResourceRecord(role, network_id, network_labels))
                     network_ids[role] = network_id
                     self._raise_if_cancelled(cancelled)
@@ -199,6 +215,7 @@ class DockerCreationTransaction:
                 else:
                     volume_labels = _creation_labels(spec, "workspace")
                     phase = "create_workspace"
+                    awaiting_create_id = True
                     volume_response = client.api.create_volume(
                         spec.volume_name,
                         labels=volume_labels,
@@ -207,6 +224,7 @@ class DockerCreationTransaction:
                     actual_volume_labels = volume_response.get("Labels")
                     if not isinstance(volume_id, str) or not volume_id:
                         raise SandboxCleanupFailed(spec.sandbox_id)
+                    awaiting_create_id = False
                     # Volume create may reuse a name; record only after full ownership matches.
                     if not labels_match(actual_volume_labels, volume_labels):
                         raise SandboxResourceConflict()
@@ -219,10 +237,7 @@ class DockerCreationTransaction:
                 phase = "configure_container"
                 host_config = client.api.create_host_config(
                     init=True,
-                    nano_cpus=spec.resources.cpu_millis * 1_000_000,
-                    mem_limit=spec.resources.memory_mib * 1024 * 1024,
-                    memswap_limit=spec.resources.memory_mib * 1024 * 1024,
-                    pids_limit=64,
+                    **_host_limits(roles["container"]),
                     cap_drop=["ALL"],
                     security_opt=["no-new-privileges:true"],
                     read_only=True,
@@ -237,7 +252,7 @@ class DockerCreationTransaction:
                 )
                 phase = "create_container"
                 environment = {}
-                if spec.network.allow_domains:
+                if "egress" in roles:
                     environment["environment"] = {
                         "HTTP_PROXY": "http://egress:18084", "http_proxy": "http://egress:18084",
                         "HTTPS_PROXY": "http://egress:18084", "https_proxy": "http://egress:18084",
@@ -246,11 +261,12 @@ class DockerCreationTransaction:
                 # Always probe the Agent, even when a custom image defines business health.
                 # BusyBox wget ignores NO_PROXY; explicitly bypass proxies for local checks.
                 environment["healthcheck"] = {
-                    "test": ["CMD", "wget", *(["-Y", "off"] if spec.network.allow_domains else []),
+                    "test": ["CMD", "wget", *(["-Y", "off"] if "egress" in roles else []),
                              "-q", "-T", "2", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"],
                     "interval": 2_000_000_000, "timeout": 3_000_000_000,
                     "start_period": 5_000_000_000, "retries": 3,
                 }
+                awaiting_create_id = True
                 container_response = client.api.create_container(
                     # Bind creation to the preflight result, even if its tag moves.
                     image=image_id,
@@ -272,6 +288,7 @@ class DockerCreationTransaction:
                 container_id = container_response.get("Id")
                 if not isinstance(container_id, str) or not container_id:
                     raise SandboxCleanupFailed(spec.sandbox_id)
+                awaiting_create_id = False
                 records.append(
                     _ResourceRecord(
                         "container",
@@ -298,10 +315,7 @@ class DockerCreationTransaction:
                 phase = "configure_proxy"
                 proxy_host_config = client.api.create_host_config(
                     init=True,
-                    nano_cpus=500_000_000,
-                    mem_limit="64m",
-                    memswap_limit="64m",
-                    pids_limit=32,
+                    **_host_limits(roles["proxy"]),
                     cap_drop=["ALL"],
                     security_opt=["no-new-privileges:true"],
                     read_only=True,
@@ -314,6 +328,7 @@ class DockerCreationTransaction:
                 proxy_environment = {"SANDBOX_PROXY_AUTH_VERSION": proxy_labels[ENDPOINT_AUTH_LABEL]}
                 if spec.access_token is not None:
                     proxy_environment["SANDBOX_ACCESS_TOKEN"] = spec.access_token
+                awaiting_create_id = True
                 proxy_response = client.api.create_container(
                     image=proxy_image_id,
                     environment=proxy_environment,
@@ -329,6 +344,7 @@ class DockerCreationTransaction:
                 proxy_id = proxy_response.get("Id")
                 if not isinstance(proxy_id, str) or not proxy_id:
                     raise SandboxCleanupFailed(spec.sandbox_id)
+                awaiting_create_id = False
                 records.append(_ResourceRecord("proxy", proxy_id, proxy_labels))
                 self._raise_if_cancelled(cancelled)
                 phase = "connect_proxy"
@@ -341,18 +357,18 @@ class DockerCreationTransaction:
                 proxy.start()
                 self._raise_if_cancelled(cancelled)
 
-                if spec.network.allow_domains:
+                if "egress" in roles:
                     egress_labels = _creation_labels(spec, "egress")
                     phase = "configure_egress"
                     egress_host_config = client.api.create_host_config(
-                        nano_cpus=500_000_000, mem_limit=128 * 1024 * 1024,
-                        memswap_limit=128 * 1024 * 1024, pids_limit=32,
+                        **_host_limits(roles["egress"]),
                         cap_drop=["ALL"], security_opt=["no-new-privileges:true"],
                         read_only=True, network_mode=spec.ingress_network_name,
                     )
                     arguments = [argument for domain in spec.network.allow_domains
                                  for argument in ("-allow-domain", domain)]
                     phase = "create_egress"
+                    awaiting_create_id = True
                     egress_response = client.api.create_container(
                         image=egress_image_id, name=spec.egress_name,
                         labels=egress_labels, user="10001:10001", command=arguments,
@@ -362,6 +378,7 @@ class DockerCreationTransaction:
                     egress_id = egress_response.get("Id")
                     if not isinstance(egress_id, str) or not egress_id:
                         raise SandboxCleanupFailed(spec.sandbox_id)
+                    awaiting_create_id = False
                     records.append(_ResourceRecord("egress", egress_id, egress_labels))
                     self._raise_if_cancelled(cancelled)
                     phase = "connect_egress"
@@ -405,13 +422,13 @@ class DockerCreationTransaction:
                         classified.__cause__ = error
                     primary_error = SandboxCleanupFailed(spec.sandbox_id)
                     primary_error.creation_failure = CreationFailureInfo(
-                        phase, state, report.cleanup_issues,
+                        phase, state, report.cleanup_issues, submissions_settled=not awaiting_create_id,
                     )
                     raise primary_error from classified
                 primary_error = classified
                 if isinstance(classified, SandboxError):
                     classified.creation_failure = CreationFailureInfo(
-                        phase, state, report.cleanup_issues,
+                        phase, state, report.cleanup_issues, submissions_settled=not awaiting_create_id,
                     )
                 raise classified from error
         finally:
@@ -423,17 +440,14 @@ class DockerCreationTransaction:
                     # Close failed after creation; retain recovery data instead of reporting success.
                     cleanup_error = SandboxCleanupFailed(spec.sandbox_id)
                     cleanup_error.creation_failure = CreationFailureInfo(
-                        "close_client", CreationResourceState.UNKNOWN, (issue,),
+                        "close_client", CreationResourceState.UNKNOWN, (issue,), submissions_settled=True,
                     )
                     raise cleanup_error from error
                 if isinstance(primary_error, SandboxError):
                     # Close diagnostics must not replace the primary failure or its resource state.
                     info = primary_error.creation_failure
                     if info is not None:
-                        primary_error.creation_failure = CreationFailureInfo(
-                            info.phase, info.resource_state,
-                            (*info.cleanup_issues, issue),
-                        )
+                        primary_error.creation_failure = replace(info, cleanup_issues=(*info.cleanup_issues, issue))
 
     def _classify_error(self, error: Exception) -> SandboxError:
         """Map Docker failures to stable sandbox domain errors."""
@@ -529,7 +543,7 @@ class DockerCreationTransaction:
             cleanup_error = SandboxCleanupFailed(spec.sandbox_id)
             cleanup_error.creation_failure = CreationFailureInfo(
                 "rollback_committed", CreationResourceState.UNKNOWN,
-                (CleanupIssue("client", "open", _cleanup_error_type(error)),),
+                (CleanupIssue("client", "open", _cleanup_error_type(error)),), submissions_settled=True,
             )
             raise cleanup_error from error
 
@@ -540,7 +554,7 @@ class DockerCreationTransaction:
             if report.resource_state != CreationResourceState.ROLLED_BACK:
                 cleanup_error = SandboxCleanupFailed(spec.sandbox_id)
                 cleanup_error.creation_failure = CreationFailureInfo(
-                    "rollback_committed", report.resource_state, report.cleanup_issues,
+                    "rollback_committed", report.resource_state, report.cleanup_issues, submissions_settled=True,
                 )
                 raise cleanup_error
         except Exception as error:
@@ -556,13 +570,13 @@ class DockerCreationTransaction:
                     cleanup_error.creation_failure = CreationFailureInfo(
                         # Keep UNKNOWN on close failure even after verified absence.
                         "rollback_committed", CreationResourceState.UNKNOWN,
-                        (*report.cleanup_issues, issue),
+                        (*report.cleanup_issues, issue), submissions_settled=True,
                     )
                     raise cleanup_error from error
                 if isinstance(primary_error, SandboxError):
                     primary_error.creation_failure = CreationFailureInfo(
                         "rollback_committed", report.resource_state,
-                        (*report.cleanup_issues, issue),
+                        (*report.cleanup_issues, issue), submissions_settled=True,
                     )
 
     def _raise_if_cancelled(self, cancelled: threading.Event) -> None:

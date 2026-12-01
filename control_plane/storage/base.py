@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Literal, Protocol
 
 from control_plane.domain.endpoint import SandboxAccessCredential
+from control_plane.domain.resources import ResourceBudget, ResourceCost
 from control_plane.domain.sandbox import (
     SandboxLifecycleRecord,
     SandboxListPage,
@@ -22,8 +23,11 @@ class LifecycleStore(Protocol):
         """Explicitly initialize durable storage or fail application startup."""
         ...
 
-    async def create(self, record: SandboxLifecycleRecord, *, credential: SandboxAccessCredential | None = None, max_instances: int = 10) -> None:
-        """Atomically check total capacity and insert pending identity and its credential."""
+    async def create(
+        self, record: SandboxLifecycleRecord, *, credential: SandboxAccessCredential | None = None,
+        max_instances: int = 10, cost: ResourceCost | None = None, budget: ResourceBudget = ResourceBudget(),
+    ) -> None:
+        """Check capacity and insert the reservation, pending identity and credential atomically."""
         ...
 
     async def list_sandboxes(self, *, limit: int = 20, cursor: str | None = None) -> SandboxListPage:
@@ -74,8 +78,21 @@ class LifecycleStore(Protocol):
         """Read one bounded pending batch without confirming or changing creation state."""
         ...
 
+    async def creation_in_progress(self, sandbox_id: str, transaction_id: str) -> bool:
+        """Read whether deletion must preserve the reservation before inspecting Docker."""
+        ...
+
+    async def get_orphan_reservations(self, sandbox_id: str) -> list[tuple[str, bool]]:
+        """Read original transactions without lifecycle rows and their creation status."""
+        ...
+
+    async def settle_creation(self, sandbox_id: str, transaction_id: str, *, cleaned: bool) -> None:
+        """Record final worker outcome and release an orphan only on confirmed cleanup."""
+        ...
+
     async def delete(
         self, sandbox_id: str, transaction_id: str, *, expected_version: int,
+        release_reservation: bool = True,
     ) -> None:
         """Remove only the matching transaction and version, allowing absent retries."""
         ...
@@ -107,6 +124,7 @@ class LifecycleStore(Protocol):
     async def create_with_workspace(
         self, record: SandboxLifecycleRecord, binding: WorkspaceBinding, *, expected_workspace_version: int,
         credential: SandboxAccessCredential | None = None, max_instances: int = 10,
+        cost: ResourceCost | None = None, budget: ResourceBudget = ResourceBudget(),
     ) -> None:
         """Atomically prewrite a pending sandbox and acquire an available workspace."""
         ...
@@ -134,6 +152,14 @@ class LifecycleInstanceLimitExceeded(LifecycleStoreError):
     def __init__(self) -> None:
         """Expose a fixed expected admission result without backend diagnostics."""
         RuntimeError.__init__(self, "sandbox instance limit exceeded")
+
+
+class LifecycleResourceBudgetExceeded(LifecycleStoreError):
+    """Report a configured budget that cannot accommodate another creation."""
+
+    def __init__(self) -> None:
+        """Keep the refusal distinct from failures to read or write the reservation."""
+        RuntimeError.__init__(self, "sandbox resource budget exceeded")
 
 
 class LifecycleStoreConflict(LifecycleStoreError):

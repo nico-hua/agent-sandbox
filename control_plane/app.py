@@ -21,6 +21,7 @@ from control_plane.api.workspace_router import workspace_router
 from control_plane.common.async_tasks import settle_task
 from control_plane.config.settings import ControlPlaneSettings
 from control_plane.domain.maintenance import SandboxPendingRecoveryResult
+from control_plane.domain.resources import ResourceBudget
 from control_plane.runtime.agent_probe import HTTPAgentHealthProbe
 from control_plane.runtime.base_runtime import AgentHealthProbe, SandboxRuntime
 from control_plane.runtime.docker.docker_runtime import DockerRuntime
@@ -71,6 +72,10 @@ def _assemble_application(
         agent_probe=agent_probe,
         max_concurrent_creates=settings.max_concurrent_creates,
         max_instances=settings.max_instances,
+        resource_budget=ResourceBudget(
+            cpu_millis=settings.budget_cpu_millis, memory_mib=settings.budget_memory_mib,
+            pids=settings.budget_pids, containers=settings.budget_containers,
+        ),
         environment_names=environment_names,
         instance_auth_enabled=settings.instance_auth_enabled,
     )
