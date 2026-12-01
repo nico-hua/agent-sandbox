@@ -18,7 +18,7 @@ Agent Sandbox 面向 AI Agent 工作负载，当前支持 Linux/WSL 本机 Docke
 - `domain/` 按实例、工作区、入口凭据和维护结果组织类型与约束，只使用标准库和同层模块。新增业务规则放入相应的领域或服务模块，`common/` 只放跨层通用机制。
 - `SandboxService` 是统一业务入口，持有创建准入与实例锁，负责暂停、恢复、续期和删除编排。`SandboxCreation` 负责 pending 预写、Docker 创建、active 确认及失败补偿，沿用入口持有的实例协调。查询聚合、入口授权、独立卷和维护调度分别放在 `sandbox_queries.py`、`endpoint_access.py`、`workspace_service.py`、`sandbox_maintenance.py`。
 - 服务仅通过 `runtime/base_runtime.py` 和 `storage/base.py` 访问底层能力。具体适配器在 `app.py` 装配。禁止 API 调用 Runtime、Store 或 SDK，禁止服务导入 Docker 或 SQLite 实现，禁止两个适配器互相调用。
-- `runtime/docker/` 的唯一生产实现为 `DockerRuntime`，负责 Docker 客户端及精确资源操作。`storage/sqlite/` 管理元数据连接、v8 初始化与运行锁。实例记录、凭据和工作区占用的写入与释放属于同一 SQLite Store，跨实体写入保持原事务边界。见 [控制面设计](docs/control_plane/DESIGN.md#分层与装配)。
+- `runtime/docker/` 的唯一生产实现为 `DockerRuntime`，负责 Docker 客户端及精确资源操作。`storage/sqlite/` 管理元数据连接、v9 初始化与运行锁。实例记录、凭据和工作区占用的写入与释放属于同一 SQLite Store，跨实体写入保持原事务边界。见 [控制面设计](docs/control_plane/DESIGN.md#分层与装配)。
 - 控制面导入统一使用 `control_plane.<层>`，源码不修改 `sys.path`。pytest 保持 `testpaths = ["tests"]`、`pythonpath = [".."]`，共享夹具使用 conftest 或明确的 fakes。
 - 各具名函数及测试函数都有函数级注释或 docstring，概括职责和重要语义。Go 导出声明按名称开头。复杂分支的内部注释解释原因。拆分以独立职责为界，保持最小变更。
 - `sandbox_agent/`、`egress_proxy/` 为独立 Go module，`sdk/python/` 为独立 Python 项目，`ingress_proxy/` 保存动态入口镜像。镜像构建以组件目录为上下文。出口代理的独立 smoke 及其离线测试位于 `egress_proxy/tests/`。
@@ -29,7 +29,7 @@ Agent Sandbox 面向 AI Agent 工作负载，当前支持 Linux/WSL 本机 Docke
 - Docker client 延迟创建，ping 使用 0.5 秒 transport timeout，生命周期操作与查询使用 5 秒。每次操作负责关闭其客户端。根就绪探测只调用只读 `ping()`。
 - 公共创建只允许注册环境及受约束 CPU、内存、TTL 和精确域名白名单。环境映射由可信代码装配，解析后固定镜像 ID。Docker 网络、入口和挂载采用固定安全策略，命令与文件数据路径留在数据面。
 - 创建占用准入名额直至事务或补偿收尾。独立工作区创建沿同一实例锁完成挂载与补偿，删除前必须核对资源精确 ID、完整归属标签和预期事务。结果不明时保留恢复依据与占用。取消后等待已提交到工作线程的操作得出实际结果。
-- 启动在实际数据库路径持 RunLock 后才初始化 SQLite。只支持当前 schema 8。默认验证使用临时库，禁止修改、重建或清理开发数据库及工作负载。详见 [存储约束](control_plane/storage/AGENTS.md) 和 [运行手册](docs/control_plane/RUNBOOK.md)。
+- 启动在实际数据库路径持 RunLock 后才初始化 SQLite。只支持当前 schema 9。默认验证使用临时库，禁止修改、重建或清理开发数据库及工作负载。详见 [存储约束](control_plane/storage/AGENTS.md) 和 [运行手册](docs/control_plane/RUNBOOK.md)。
 
 ## 测试、文档与 Git
 

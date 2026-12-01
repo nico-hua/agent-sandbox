@@ -72,6 +72,7 @@ def _assemble_application(
         agent_probe=agent_probe,
         max_concurrent_creates=settings.max_concurrent_creates,
         max_instances=settings.max_instances,
+        warm_pool_size=settings.warm_pool_size,
         resource_budget=ResourceBudget(
             cpu_millis=settings.budget_cpu_millis, memory_mib=settings.budget_memory_mib,
             pids=settings.budget_pids, containers=settings.budget_containers,
@@ -93,6 +94,7 @@ def _assemble_application(
         lifespan_running = True
         application.state.pending_recovery_result = None
         task: asyncio.Task[None] | None = None
+        pool_starting = False
         run_lock: SQLiteRunLock | None = None
         try:
             if isinstance(lifecycle_store, SQLiteLifecycleStore):
@@ -112,6 +114,8 @@ def _assemble_application(
                 _log_pending_recovery(result)
                 if result.error not in {None, "docker_unavailable"}:
                     raise LifecycleStoreError()
+            pool_starting = True
+            await settle_task(asyncio.create_task(service.start_warm_pool()), propagate_cancellation=True)
             if settings.reaper_enabled:
                 task = asyncio.create_task(
                     run_reaper(
@@ -131,10 +135,14 @@ def _assemble_application(
             finally:
                 application.state.reaper_task = None
                 try:
-                    if run_lock is not None:
-                        run_lock.release()
+                    if pool_starting:
+                        await settle_task(asyncio.create_task(service.stop_warm_pool()), propagate_cancellation=True)
                 finally:
-                    lifespan_running = False
+                    try:
+                        if run_lock is not None:
+                            run_lock.release()
+                    finally:
+                        lifespan_running = False
 
     application = FastAPI(
         lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False,

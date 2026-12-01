@@ -150,9 +150,9 @@ class SandboxDeleteFailed(SandboxError):
 
 
 class SandboxMetadataUnavailable(SandboxError):
-    """Report an unavailable lifecycle store with a traceable public sandbox ID."""
+    """Report storage failure, including an affected public ID when one is known."""
 
-    def __init__(self, sandbox_id: str) -> None:
+    def __init__(self, sandbox_id: str | None = None) -> None:
         """Keep storage details private while identifying the affected instance."""
         super().__init__("sandbox lifecycle metadata is unavailable")
         self.sandbox_id = sandbox_id

@@ -93,6 +93,17 @@ class FakeLifecycleStore:
         """Record application startup initialization without changing stored records."""
         self.initialize_calls += 1
 
+    async def reset_pool_ready(self) -> None:
+        """The cold-path fake has no persisted pool entries to revalidate."""
+
+    async def get_pool_entries(self) -> list[tuple[str, str, str]]:
+        """Keep baseline service tests on the cold path; pool tests use SQLite."""
+        return []
+
+    async def is_pool_owned(self, sandbox_id: str) -> bool:
+        """Expose the public records maintained by this cold-path test store."""
+        return False
+
     async def create(
         self, record: SandboxLifecycleRecord, *, credential: SandboxAccessCredential | None = None,
         max_instances: int = 10, cost: ResourceCost | None = None, budget: ResourceBudget = ResourceBudget(),

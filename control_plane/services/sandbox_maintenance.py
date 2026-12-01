@@ -46,6 +46,7 @@ from control_plane.services.endpoint_access import (
 from control_plane.services.sandbox_queries import (
     identities_match,
     read_lifecycle_record,
+    require_public_instance,
 )
 from control_plane.services.workspace_service import WorkspaceService
 from control_plane.storage.base import (
@@ -191,6 +192,7 @@ class SandboxMaintenance:
         candidate = await settle_task(lookup, propagate_cancellation=True)
         if candidate is None:
             raise SandboxNotFound()
+        await require_public_instance(self._store, sandbox_id)
         if candidate.management_state != "pending":
             raise SandboxPendingInspectionConflict()
 

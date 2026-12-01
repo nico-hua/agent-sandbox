@@ -48,6 +48,12 @@ def _parse_bool(value: str) -> bool:
     return {"true": True, "false": False}[value.strip().lower()]
 
 
+def validate_warm_pool_size(value: int) -> None:
+    """Bound the number of preallocated instances by the supported registry size."""
+    if type(value) is not int or not 0 <= value <= 1024:
+        raise ValueError("warm_pool_size must be an integer between 0 and 1024")
+
+
 def _parse_budget(value: str) -> int:
     """Require an explicit positive decimal integer for enabled budget dimensions."""
     value = value.strip()
@@ -82,6 +88,7 @@ class ControlPlaneSettings:
     pending_recovery_batch_limit: int = field(default=100, metadata={"parse": int})
     max_concurrent_creates: int = field(default=DEFAULT_MAX_CONCURRENT_CREATES, metadata={"parse": int})
     max_instances: int = field(default=DEFAULT_MAX_INSTANCES, metadata={"parse": int})
+    warm_pool_size: int = field(default=0, metadata={"parse": int})
     budget_cpu_millis: int | None = field(default=None, metadata={"parse": _parse_budget})
     budget_memory_mib: int | None = field(default=None, metadata={"parse": _parse_budget})
     budget_pids: int | None = field(default=None, metadata={"parse": _parse_budget})
@@ -93,6 +100,7 @@ class ControlPlaneSettings:
 
     def __post_init__(self) -> None:
         """Check runtime selection, deadlines and maintenance options before startup."""
+        validate_warm_pool_size(self.warm_pool_size)
         if self.runtime != "docker":
             raise ValueError("AGENT_SANDBOX_RUNTIME only supports docker")
         if type(self.auth_enabled) is not bool:

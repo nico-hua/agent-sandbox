@@ -1,5 +1,6 @@
 """Lifecycle metadata contract and stable storage errors."""
 
+from collections.abc import Callable
 from datetime import datetime
 from typing import Literal, Protocol
 
@@ -26,8 +27,33 @@ class LifecycleStore(Protocol):
     async def create(
         self, record: SandboxLifecycleRecord, *, credential: SandboxAccessCredential | None = None,
         max_instances: int = 10, cost: ResourceCost | None = None, budget: ResourceBudget = ResourceBudget(),
+        pool_target: int = 0,
     ) -> None:
         """Check capacity and insert the reservation, pending identity and credential atomically."""
+        ...
+
+    async def get_pool_entries(self) -> list[tuple[str, str, str]]:
+        """Read pool-owned identities and states, including detached cleanup obligations."""
+        ...
+
+    async def is_pool_owned(self, sandbox_id: str) -> bool:
+        """Check private ownership even after the lifecycle row disappears."""
+        ...
+
+    async def set_pool_state(
+        self, sandbox_id: str, transaction_id: str, *, expected_state: str, state: str,
+    ) -> bool:
+        """Change one exact pool entry only if its current state matches."""
+        ...
+
+    async def reset_pool_ready(self) -> None:
+        """Require fresh validation of persisted ready entries on startup."""
+        ...
+
+    async def claim_pool(
+        self, now: datetime | Callable[[], datetime], ttl_seconds: int,
+    ) -> SandboxLifecycleRecord | None:
+        """Hand off one verified ready instance with a new lease under a short write lock."""
         ...
 
     async def list_sandboxes(self, *, limit: int = 20, cursor: str | None = None) -> SandboxListPage:

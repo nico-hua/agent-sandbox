@@ -223,7 +223,8 @@ async def test_api_maps_unavailable_metadata_without_database_details(
     assert "secret" not in response.text
     assert "SQL" not in response.text
     assert str(path) not in response.text
-    assert runtime.calls == (1 if method == "GET" else 0)
+    # Without readable ownership metadata, even legacy Docker lookup must be withheld.
+    assert runtime.calls == 0
 
 
 @pytest.mark.anyio

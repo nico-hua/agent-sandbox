@@ -12,6 +12,7 @@ from control_plane.config.defaults import (
     DEFAULT_MAX_CONCURRENT_CREATES,
     DEFAULT_MAX_INSTANCES,
 )
+from control_plane.config.settings import validate_warm_pool_size
 from control_plane.domain.endpoint import SandboxEndpoint, SandboxServiceEndpoint
 from control_plane.domain.errors import (
     DockerUnavailable,
@@ -71,8 +72,10 @@ from control_plane.services.sandbox_queries import (
     SandboxQueries,
     identities_match,
     read_lifecycle_record,
+    require_public_instance,
     require_sandbox_id,
 )
+from control_plane.services.warm_pool import WarmPool
 from control_plane.services.workspace_service import WorkspaceService
 from control_plane.storage.base import (
     LifecycleRecordNotFound,
@@ -106,6 +109,7 @@ class SandboxService:
         max_concurrent_creates: int = DEFAULT_MAX_CONCURRENT_CREATES,
         max_instances: int = DEFAULT_MAX_INSTANCES,
         resource_budget: ResourceBudget = ResourceBudget(),
+        warm_pool_size: int = 0,
         environment_names: Collection[str] | None = None,
         instance_auth_enabled: bool = True,
     ) -> None:
@@ -118,6 +122,7 @@ class SandboxService:
             raise ValueError("instance_auth_enabled must be a boolean")
         if type(resource_budget) is not ResourceBudget:
             raise ValueError("resource_budget must be a ResourceBudget")
+        validate_warm_pool_size(warm_pool_size)
         self._instance_auth_enabled = instance_auth_enabled
         names = BUILTIN_ENVIRONMENTS if environment_names is None else environment_names
         if (
@@ -132,8 +137,8 @@ class SandboxService:
         self._max_concurrent_creates = max_concurrent_creates
         self._creates_in_progress = 0
         self._instance_operations: dict[str, tuple[asyncio.Lock, int]] = {}
-        self._workspace_creation_owners: ContextVar[frozenset[str]] = ContextVar(
-            "workspace_creation_owners", default=frozenset(),
+        self._creation_lock_owners: ContextVar[frozenset[str]] = ContextVar(
+            "creation_lock_owners", default=frozenset(),
         )
         self._runtime = runtime
         self._store = store
@@ -151,6 +156,23 @@ class SandboxService:
         self._queries = SandboxQueries(runtime, store, self._workspaces, agent_probe, max_instances)
         self._endpoint_access = EndpointAccess(runtime, store, self._queries)
         self._maintenance = SandboxMaintenance(runtime, store, self._workspaces, self._now, self._reap_candidate)
+        self._pool_target = warm_pool_size if instance_auth_enabled else 0
+        self._pool_started = False
+        self._warm_pool = WarmPool(store, runtime, agent_probe, self._pool_target, self._prepare_pool_instance)
+
+    async def start_warm_pool(self) -> None:
+        """Invalidate old readiness under the application run lock before enabling claims."""
+        await self._warm_pool.start()
+        self._pool_started = True
+
+    async def stop_warm_pool(self) -> None:
+        """Stop handoffs before settling the background worker."""
+        self._pool_started = False
+        await self._warm_pool.stop()
+
+    async def _prepare_pool_instance(self) -> None:
+        """Provision one private default sandbox through the same creation admission."""
+        await self._create_with_admission(SandboxCreateOptions(), pool_target=self._pool_target)
 
     async def ping(self) -> None:
         """Check backend availability and propagate its domain errors."""
@@ -182,6 +204,27 @@ class SandboxService:
     async def create(self, options: SandboxCreateOptions | None = None) -> SandboxCreateResult:
         """Validate then admit without queueing, holding capacity through all transaction cleanup."""
         options = validate_creation_options(options, self._environment_names)
+        if self._pool_started and self._pool_target and options == SandboxCreateOptions(ttl_seconds=options.ttl_seconds):
+            # The TTL belongs to the incoming lease; every other effective
+            # option must match the single supported preparation profile.
+            claim = asyncio.create_task(self._store.claim_pool(self._now, options.ttl_seconds))
+            try:
+                record = await settle_task(claim, propagate_cancellation=True)
+            except asyncio.CancelledError:
+                # A committed claim is user-owned even after a lost response.
+                self._warm_pool.wake()
+                raise
+            except Exception as error:
+                # The write may have committed before SQLite lost its acknowledgement.
+                self._warm_pool.wake()
+                raise SandboxMetadataUnavailable() from error
+            if record is not None:
+                self._warm_pool.wake()
+                return SandboxCreateResult(record.sandbox_id, "started", record.claimed_at, record.expires_at)
+        return await self._create_with_admission(options)
+
+    async def _create_with_admission(self, options: SandboxCreateOptions, *, pool_target: int = 0) -> SandboxCreateResult:
+        """Limit concurrent Docker provisions across pool and foreground callers."""
         # There is no await between checking and claiming: competing tasks on
         # this Service's event loop cannot interleave admission. This is not a
         # cross-thread, process or worker capacity guarantee.
@@ -189,27 +232,26 @@ class SandboxService:
             raise SandboxCreateCapacityExceeded()
         self._creates_in_progress += 1
         try:
-            return await self._create_admitted(options)
+            return await self._create_admitted(options, pool_target=pool_target)
         finally:
             # Existing helpers settle critical workers and compensation before
             # returning or raising, including repeated caller cancellation.
             self._creates_in_progress -= 1
 
-    async def _create_admitted(self, options: SandboxCreateOptions) -> SandboxCreateResult:
-        """Keep any independent workspace mount guarded through creation and compensation."""
+    async def _create_admitted(self, options: SandboxCreateOptions, *, pool_target: int) -> SandboxCreateResult:
+        """Guard pool ownership and independent mounts through creation and compensation."""
         spec = build_spec(
             options, self._now(), self._id_factory, self._transaction_id_factory,
             instance_auth_enabled=self._instance_auth_enabled,
         )
-        if options.workspace_id is None:
+        if options.workspace_id is None and not pool_target:
             return await self._creation.run(spec, workspace_id=None)
-        # Deletion must not free a still-in-flight independent workspace mount.
         async with self._instance_operation(spec.sandbox_id):
-            owner = self._workspace_creation_owners.set(frozenset({spec.sandbox_id}))
+            owner = self._creation_lock_owners.set(frozenset({spec.sandbox_id}))
             try:
-                return await self._creation.run(spec, workspace_id=options.workspace_id)
+                return await self._creation.run(spec, workspace_id=options.workspace_id, pool_target=pool_target)
             finally:
-                self._workspace_creation_owners.reset(owner)
+                self._creation_lock_owners.reset(owner)
 
     async def list_sandboxes(self, *, limit: int = 20, cursor: str | None = None) -> SandboxListResult:
         """List persisted public summaries without using the runtime or credentials."""
@@ -227,7 +269,7 @@ class SandboxService:
         """Renew an identity-matched, active, unexpired instance using one UTC clock snapshot."""
         if type(ttl_seconds) is not int or not 1 <= ttl_seconds <= 86400:
             raise ValueError("ttl_seconds must be an integer between 1 and 86400")
-        require_sandbox_id(sandbox_id)
+        await require_public_instance(self._store, sandbox_id)
         now = self._now()
         try:
             observed = await self._runtime.get(sandbox_id)
@@ -235,6 +277,7 @@ class SandboxService:
             raise
         except Exception as error:
             raise SandboxQueryFailed() from error
+        await require_public_instance(self._store, sandbox_id)
         record = await read_lifecycle_record(self._store, sandbox_id)
         if record is None:
             raise SandboxRenewConflict(sandbox_id)
@@ -277,10 +320,10 @@ class SandboxService:
     @asynccontextmanager
     async def _instance_operation(self, sandbox_id: str) -> AsyncIterator[None]:
         """Serialize one instance's mutations and discard entries after holders and waiters leave."""
-        # Only an explicit-workspace creation holds this ownership marker.
+        # A pool or explicit-workspace creation holds this ownership marker.
         # Its awaited compensation child inherits the context while the parent
         # keeps the physical lock, so it must not reacquire that same lock.
-        if sandbox_id in self._workspace_creation_owners.get():
+        if sandbox_id in self._creation_lock_owners.get():
             yield
             return
         lock, users = self._instance_operations.get(sandbox_id, (asyncio.Lock(), 0))
@@ -307,7 +350,7 @@ class SandboxService:
 
     async def _set_paused(self, sandbox_id: str, *, paused: bool) -> None:
         """Cancel queued work or settle an already-started mutation before releasing coordination."""
-        require_sandbox_id(sandbox_id)
+        await require_public_instance(self._store, sandbox_id)
         worker = asyncio.create_task(self._change_paused(sandbox_id, paused=paused))
         try:
             await wait_for_task(worker)
@@ -324,6 +367,7 @@ class SandboxService:
         conflict = SandboxPauseConflict if paused else SandboxResumeConflict
         failure = SandboxPauseFailed if paused else SandboxResumeFailed
         async with self._instance_operation(sandbox_id):
+            await require_public_instance(self._store, sandbox_id)
             try:
                 observation = asyncio.create_task(self._runtime.get(sandbox_id))
                 observed = await settle_task(observation, propagate_cancellation=True)
@@ -357,7 +401,7 @@ class SandboxService:
         self, sandbox_id: str, *, delete_workspace: bool = False
     ) -> None:
         """Claim and reclaim resources, preserving workspace by default and settling cancellation."""
-        require_sandbox_id(sandbox_id)
+        await require_public_instance(self._store, sandbox_id)
         worker = asyncio.create_task(self._delete(sandbox_id, delete_workspace))
         try:
             await wait_for_task(worker)
@@ -373,6 +417,7 @@ class SandboxService:
 
     async def _delete_locked(self, sandbox_id: str, delete_workspace: bool) -> None:
         """Read metadata and enter guarded deletion without requiring a complete runtime."""
+        await require_public_instance(self._store, sandbox_id)
         record = await read_lifecycle_record(self._store, sandbox_id)
         if record is not None and record.sandbox_id != sandbox_id:
             raise SandboxMetadataConflict(sandbox_id)
@@ -487,6 +532,12 @@ class SandboxService:
     async def recover_pending(self, sandbox_id: str) -> SandboxPendingRecoveryItem:
         """Confirm one target while the caller holds the control plane's database run lock."""
         require_sandbox_id(sandbox_id)
+        try:
+            await require_public_instance(self._store, sandbox_id)
+        except SandboxNotFound:
+            return SandboxPendingRecoveryItem(sandbox_id, "skipped", "sandbox_not_found")
+        except SandboxMetadataUnavailable:
+            return SandboxPendingRecoveryItem(sandbox_id, "failed", "sandbox_metadata_unavailable")
         return await self._maintenance.recover_pending(sandbox_id)
 
     async def recover_pending_once(self, limit: int = 100) -> SandboxPendingRecoveryResult:

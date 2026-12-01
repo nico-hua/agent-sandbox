@@ -22,6 +22,10 @@ class AgentHealthProbe(Protocol):
         """Confirm fixed Agent health or raise a sanitized domain failure."""
         ...
 
+    async def check_authenticated(self, endpoint: str, token: str) -> None:
+        """Confirm the protected health route denies anonymous access and accepts the instance token."""
+        ...
+
 
 class SandboxRuntime(ABC):
     """Define readiness, lifecycle and read-only state/entry lookup for a backend."""

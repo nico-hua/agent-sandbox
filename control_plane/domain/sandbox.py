@@ -21,6 +21,7 @@ MAX_CUSTOM_ENVIRONMENTS = 32
 DEFAULT_TTL_SECONDS = 1800
 DEFAULT_CPU_MILLIS = 1000
 DEFAULT_MEMORY_MIB = 256
+WARM_POOL_READY_MAX_AGE_SECONDS = 60
 
 
 def _validate_environment(value: SandboxEnvironment) -> None:
@@ -249,6 +250,7 @@ class SandboxLifecycleRecord:
     version: int = 0
     management_state: SandboxManagementState = "pending"
     workspace_id: str | None = None
+    claimed_at: datetime | None = None
 
     def __post_init__(self) -> None:
         """Require immutable identity, UTC times, a version and a known management state."""
@@ -259,6 +261,9 @@ class SandboxLifecycleRecord:
         if self.created_at is None or self.expires_at is None:
             raise ValueError("lifecycle records require both times")
         _validate_lifecycle_times(self.created_at, self.expires_at)
+        if self.claimed_at is not None:
+            _validate_lifecycle_times(self.created_at, self.claimed_at)
+            _validate_lifecycle_times(self.claimed_at, self.expires_at)
         if type(self.version) is not int or self.version < 0:
             raise ValueError("version must be a nonnegative integer")
         if self.management_state not in ("pending", "active", "deleting"):

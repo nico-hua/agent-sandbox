@@ -5,8 +5,8 @@ import sqlite3
 
 from control_plane.storage.base import LifecycleSchemaError, LifecycleStoreError
 
-SCHEMA_VERSION = 8
-LIFECYCLE_COLUMNS = "sandbox_id, transaction_id, created_at_us, expires_at_us, version, management_state, workspace_id"
+SCHEMA_VERSION = 9
+LIFECYCLE_COLUMNS = "sandbox_id, transaction_id, created_at_us, expires_at_us, version, management_state, workspace_id, claimed_at_us"
 
 SCHEMA_DEFINITIONS = (
     ("table", "lifecycle_records", """
@@ -19,6 +19,7 @@ SCHEMA_DEFINITIONS = (
             management_state TEXT NOT NULL
                 CHECK (management_state IN ('pending', 'active', 'deleting')),
             workspace_id TEXT REFERENCES workspaces(workspace_id),
+            claimed_at_us INTEGER CHECK (claimed_at_us BETWEEN created_at_us AND expires_at_us),
             UNIQUE (workspace_id)
         ) STRICT
     """),
@@ -89,6 +90,16 @@ SCHEMA_DEFINITIONS = (
                 OR (cpu_millis IS NOT NULL AND cpu_millis > 0 AND memory_mib IS NOT NULL AND memory_mib > 0
                     AND pids IS NOT NULL AND pids > 0 AND containers IS NOT NULL AND containers > 0)
             )
+        ) STRICT
+    """),
+    ("table", "warm_pool_entries", """
+        CREATE TABLE warm_pool_entries (
+            sandbox_id TEXT PRIMARY KEY NOT NULL,
+            transaction_id TEXT NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('preparing', 'ready', 'cleaning')),
+            ready_at_us INTEGER CHECK ((state = 'ready') = (ready_at_us IS NOT NULL)),
+            FOREIGN KEY (sandbox_id, transaction_id)
+                REFERENCES resource_reservations(sandbox_id, transaction_id) ON DELETE CASCADE
         ) STRICT
     """),
 )

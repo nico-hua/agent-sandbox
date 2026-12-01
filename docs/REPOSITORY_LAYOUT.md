@@ -35,6 +35,7 @@ docs/              文档导航、设计、协议、运行手册和进度
 | `domain/{errors,validation}.py` | 领域异常和共用字段校验 |
 | `services/sandbox_service.py` | 生命周期统一入口、创建准入、实例锁及状态协调 |
 | `services/sandbox_creation.py` | pending 预写、资源创建、active 确认和按原事务补偿 |
+| `services/warm_pool.py` | 单任务补池、入口认证复核与未交付实例的清理重试 |
 | `services/sandbox_lifecycle.py` | 手动删除、回收和创建补偿共用的元数据删除守卫 |
 | `services/sandbox_queries.py` | 公开摘要分页、运行时与元数据核对、Agent 就绪探测 |
 | `services/workspace_service.py` | 独立卷的创建、查询、删除，以及实例绑定的校验 |
@@ -47,7 +48,7 @@ docs/              文档导航、设计、协议、运行手册和进度
 | `runtime/docker/{endpoint,egress}.py` | 入口代理和出站代理校验，供查询和暂停流程共用 |
 | `runtime/docker/{lifecycle,workspaces}.py` | 原容器暂停、恢复、删除和独立卷操作 |
 | `storage/base.py`、`storage/sqlite/sqlite_store.py` | 存储协议与错误，以及保留跨实体事务的 SQLite Store |
-| `storage/sqlite/{schema,run_lock}.py` | v8 初始化与结构校验、同库系统独占锁 |
+| `storage/sqlite/{schema,run_lock}.py` | v9 初始化与结构校验、同库系统独占锁 |
 | `common/async_tasks.py` | 关键任务等待、重复取消和实际结果收尾 |
 
 测试按入口与组件分目录，共享夹具集中在 `conftest.py`、`fakes.py`、Runtime/Storage fakes 和集成 helpers。这些测试导入真实契约与测试夹具，隔离集成使用临时数据库和原资源 ID/完整标签清理。

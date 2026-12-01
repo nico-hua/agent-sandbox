@@ -40,7 +40,7 @@ scheme 不区分大小写，`Bearer` 后恰好一个普通空格；重复 header
 
 底层 Docker 异常、配置路径、数据库路径、SQL、环境变量和调用栈不会写入错误响应。针对单个实例的生命周期存储错误可在 `data.sandbox_id` 中提供诊断 ID，用于定位记录和重试；列表错误不附带实例 ID。已知异常及其子类按固定映射响应，不读取异常消息生成公开文案；未知异常对外返回固定的 500 `internal server error`。默认路由缺失返回 404，方法不匹配返回 405 并保留 `Allow`，框架参数校验返回 400。格式错误的实例或工作区 ID 在对应路由上返回 400。
 
-默认数据库为 `control_plane/.local/lifecycle.sqlite3`，可在 `.env` 中用 `AGENT_SANDBOX_DATABASE_PATH` 指定。认证配置通过后，lifespan 持 RunLock 初始化或核验 schema 8。不兼容的库或初始化失败会阻止启动。导入应用和装配不连接 Docker 或 SQLite。
+默认数据库为 `control_plane/.local/lifecycle.sqlite3`，可在 `.env` 中用 `AGENT_SANDBOX_DATABASE_PATH` 指定。认证配置通过后，lifespan 持 RunLock 初始化或核验 schema 9。不兼容的库或初始化失败会阻止启动。导入应用和装配不连接 Docker 或 SQLite。
 
 ## 响应协议迁移
 
@@ -149,7 +149,7 @@ Docker 暂时不可用不会阻止 Control 进程启动，`GET /healthz` 仍可�
 | 字段                      | 默认值    | 允许范围与语义                                                                    |
 | ------------------------- | --------- | --------------------------------------------------------------------------------- |
 | `environment`           | `basic` | 严格 ASCII 环境名；默认注册 `basic`、`python`、`node`，可选服务端额外注册名 |
-| `ttl_seconds`           | 1800      | 整数 1～86400；从创建开始时刻计算初始期限                                         |
+| `ttl_seconds`           | 1800      | 整数 1～86400；从冷创建开始或领取成功时计算初始期限                                         |
 | `resources.cpu_millis`  | 1000      | 整数 100～2000；1000 表示 1 CPU 的使用上限                                        |
 | `resources.memory_mib`  | 256       | 整数 128～2048；单位为 MiB，且不提供额外 swap                                     |
 | `network.allow_domains` | `[]`    | 最多 32 条 ASCII 域名输入；非空时启用专属出口代理                                 |
@@ -194,11 +194,13 @@ curl -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" -i -X POST -H 'Content-Ty
 
 入口查询核验 Docker 中的原有代理和端口。创建成功表示资源已启动，后续可单独查询实例就绪。
 
-`created_at` 是 `SandboxService` 在写 pending、调用运行时创建前生成的带时区 UTC 时间，每次创建只读取一次时钟。`expires_at = created_at + ttl_seconds`，默认加 1800 秒；两者均使用 RFC 3339 UTC 格式，例如上述以 `Z` 结尾的时间，非零微秒会保留。创建成功后，创建响应与后续查询返回相同初始时间；查询随后采用身份匹配的 SQLite 记录中的当前过期时间。创建和查询响应不新增资源字段，SQLite 不保存资源配置；续期仅修改期限，不调整 CPU 或内存。
+启用固定预热池后，普通创建请求可直接领取一个已通过认证探测的实例。有效规格须为 `basic`、1000 毫核、256 MiB、空出口域名、未指定工作区且实例认证已开启。显式传入这些默认值同样能命中，TTL 可任选合法值。池为空或规格不匹配时立即尝试冷创建。每个实例只交付一次，后续通过原 endpoint 接口取得凭据。未领取的实例不会出现在列表，按 ID 查询、访问 endpoint 或删除均返回 404。
 
-Service 先插入 `pending`、版本为 0 的 SQLite 生命周期记录，再调用 Runtime。数据库插入失败或 ID 冲突时不创建 Docker 资源；Runtime 成功后还需将同一事务原子确认为 `active`，版本递增，才能返回 200。确认失败或结果不明确时保留诊断记录，不返回创建成功。事务 ID、版本及 `management_state` 均为内部信息，不新增为 HTTP 响应字段。
+`created_at` 对冷创建是写入 pending 前的 UTC 时间，对预热实例是领取事务内记录的 UTC 时间。`expires_at = created_at + ttl_seconds`，默认加 1800 秒；两者均使用 RFC 3339 UTC 格式，例如上述以 `Z` 结尾的时间，非零微秒会保留。创建成功后，创建响应与后续查询返回相同初始时间；查询随后采用身份匹配的 SQLite 记录中的当前过期时间。创建和查询响应不新增资源字段，SQLite 按原事务保存各角色合计的资源预留；续期仅修改期限，不调整 CPU 或内存。
 
-创建规格校验通过后，Service 非阻塞申请创建额度。`.env` 中的 `AGENT_SANDBOX_MAX_CONCURRENT_CREATES` 配置单个 Service 同时处理的创建数量，默认 2，接受 1～16 的整数。满额立即返回 429，不排队，不生成 sandbox ID、不读取创建时钟，也不写入 pending 或调用 Runtime：
+冷创建和后台准备时，Service 先插入 `pending`、版本为 0 的 SQLite 生命周期记录，再调用 Runtime。数据库插入失败或 ID 冲突时不创建 Docker 资源；Runtime 成功后还需将同一事务原子确认为 `active`，版本递增，才能返回 200。确认失败或结果不明确时保留诊断记录，不返回创建成功。事务 ID、版本及 `management_state` 均为内部信息，不新增为 HTTP 响应字段。
+
+需要新建 Docker 资源时，Service 非阻塞申请创建额度。`.env` 中的 `AGENT_SANDBOX_MAX_CONCURRENT_CREATES` 配置单个 Service 同时处理的创建数量，默认 2，接受 1～16 的整数。满额立即返回 429，不排队，不生成 sandbox ID、不读取创建时钟，也不写入 pending 或调用 Runtime：
 
 ```json
 {
@@ -218,7 +220,7 @@ Service 先插入 `pending`、版本为 0 的 SQLite 生命周期记录，再调
 
 不包含 `sandbox_id` 或 `Retry-After`，不排队或自动重试；绑定工作区的拒绝不改变占用、凭据或工作区版本。`pending`、`active`、`deleting` 都计数，包括旧无 Token 记录、暂停、停止和到期未完成清理的实例。创建成功不释放名额；只有按原身份和版本成功删除生命周期记录后才释放，明确回滚同理，未知结果和清理失败继续占用。重启从记录恢复计数，降低上限不驱逐已有实例。达到上限后仍可查询、续期、暂停／恢复、删除或回收；确认清理后数量低于上限即可再次创建。
 
-实例数上限统计同库生命周期记录。SQLite 锁定、损坏或 I/O 失败返回元数据错误。
+实例数上限也包含池持有的实例。池成员即使失去生命周期行，在确认清理前仍占名额。直接领取沿用已占的名额和预留。SQLite 锁定、损坏或 I/O 失败返回元数据错误。
 
 同库资源预算与实例数在同一 SQLite 写事务内检查。下表列出一次创建会预留的完整成本。
 
@@ -279,7 +281,7 @@ curl -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" -i -X DELETE "http://127.
 | 429         | `sandbox creation capacity exceeded`                 | 正在处理的创建数量满额，立即拒绝且未分配 sandbox ID           |
 | 409         | `sandbox resource conflict`                          | 生成的资源与已有资源冲突                                      |
 | 503         | `sandbox image is unavailable`                       | 所选预制主镜像、入口镜像或已启用的出口镜像不存在              |
-| 503         | `sandbox lifecycle metadata is unavailable`          | 生命周期预写或激活失败，含 sandbox ID；预写失败不调用 Runtime |
+| 503         | `sandbox lifecycle metadata is unavailable`          | 领取、预写或激活失败。未取得实例 ID 时 data 为 null |
 | 409         | `sandbox lifecycle metadata conflict`                | 预写或激活身份、版本冲突，含 sandbox ID                       |
 | 500         | `internal server error`                              | 请求体成功解析为非对象 JSON                                   |
 | 500         | `sandbox creation failed`                            | 创建失败，但本次已记录资源已完成回滚                          |
@@ -336,11 +338,11 @@ curl -H "Authorization: Bearer $AGENT_SANDBOX_API_KEY" -i -X DELETE "http://127.
 }
 ```
 
-数据仅来自生命周期数据库，包含全部 `pending`、`active`、`deleting` 及到期未清理记录。`management_state` 与单实例的运行 `status` 不同：记录存在不证明 Docker 资源存在，`active` 不代表运行中或 Agent 就绪。`workspace_id` 未绑定时显式为 `null`。不查询 Runtime、Agent 或 endpoint，也不读取事务身份或执行凭据，不补充数据库没有保存的环境与资源规格。
+数据仅来自生命周期数据库，包含用户持有的 `pending`、`active`、`deleting` 及到期未清理记录。`management_state` 与单实例的运行 `status` 不同：记录存在不证明 Docker 资源存在，`active` 不代表运行中或 Agent 就绪。`workspace_id` 未绑定时显式为 `null`。不查询 Runtime、Agent 或 endpoint，也不读取事务身份或执行凭据，不补充数据库没有保存的环境与资源规格。
 
-每页按整数微秒 `created_at_us`、`sandbox_id` 升序排列，SQL 最多读取 `limit + 1` 行，使用最后一条返回记录的位置生成下一页游标。没有后续记录时 `next_cursor` 为 `null`。游标格式为 `v1.` 加无 padding 的 URL-safe Base64，内容是紧凑 JSON `[created_at_us, sandbox_id]`，最多 256 个 ASCII 字符；只用于定位，不是认证凭据。请原样传回，不自行修改。锚点记录删除后仍可按位置继续。
+每页按公开的 `created_at`（整数微秒）、`sandbox_id` 升序排列，SQL 最多读取 `limit + 1` 行，使用最后一条返回记录的位置生成下一页游标。没有后续记录时 `next_cursor` 为 `null`。游标格式为 `v1.` 加无 padding 的 URL-safe Base64，内容是紧凑 JSON `[created_at_us, sandbox_id]`，最多 256 个 ASCII 字符；只用于定位，不是认证凭据。请原样传回，不自行修改。锚点记录删除后仍可按位置继续。
 
-`managed_count` 与本页在同一 SQLite 读事务获取，口径与实例总量限制一致；`max_instances` 是当前服务端上限，调低配置后允许 `managed_count > max_instances`。多次翻页不共享快照，并发创建或删除可能改变后续页面；列表不自动清理或释放额度。Docker 不可用时，只要数据库可读仍可列出。
+`managed_count` 与本页在同一 SQLite 读事务获取，只统计公共列表可见实例。池持有的实例另占容量，因此即使列表未满，冷创建也可能触发上限。`max_instances` 是当前服务端上限，调低配置后允许 `managed_count > max_instances`。多次翻页不共享快照，并发创建或删除可能改变后续页面；列表不自动清理或释放额度。Docker 不可用时，只要数据库可读仍可列出。
 
 | HTTP 状态码 | `message`                         | 含义                                                                      |
 | ----------- | ----------------------------------- | ------------------------------------------------------------------------- |

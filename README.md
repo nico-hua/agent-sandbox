@@ -53,7 +53,7 @@ uv run --locked uvicorn control_plane.app:app --app-dir .. --host 127.0.0.1 --po
 
 控制面从 `control_plane/.env` 读取启动配置。启用认证时，调用控制面的终端需要设置同一个 `AGENT_SANDBOX_API_KEY`。`.env` 已被 Git 忽略。详见 [认证与启动](docs/control_plane/DESIGN.md#控制面认证与启动配置)。
 
-默认数据库为 `control_plane/.local/lifecycle.sqlite3`，路径不随工作目录变化。启动持 RunLock 初始化或核验 schema 8，版本不匹配时拒绝启动。可在同一数据库内按 CPU、内存、PID 和容器数独立配置创建预算。详见 [数据库初始化](docs/control_plane/RUNBOOK.md#数据库初始化)。
+默认数据库为 `control_plane/.local/lifecycle.sqlite3`，路径不随工作目录变化。启动持 RunLock 初始化或核验 schema 9，版本不匹配时拒绝启动。可在同一数据库内按 CPU、内存、PID 和容器数独立配置创建预算。可选的[固定容量预热池](docs/control_plane/RUNBOOK.md#固定容量预热池)可让默认规格请求直接领取已就绪实例。数据库要求详见 [数据库初始化](docs/control_plane/RUNBOOK.md#数据库初始化)。
 
 ### 3. 创建并使用 sandbox
 

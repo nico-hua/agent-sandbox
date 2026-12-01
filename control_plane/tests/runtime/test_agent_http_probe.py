@@ -221,3 +221,46 @@ async def test_environment_proxies_do_not_intercept_real_loopback_request(monkey
     finally:
         server.close()
         await server.wait_closed()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anonymous_status,authorized_status,success", [
+    (401, 200, True), (200, 200, False), (401, 401, False), (302, 200, False),
+])
+async def test_warm_pool_probe_requires_protection_and_a_working_token(
+    anonymous_status, authorized_status, success,
+):
+    """A read-only protected health request must deny anonymous and accept the verified credential."""
+    requests = []
+    token = "t" * 43
+
+    def handler(request):
+        """Observe only the two authenticated readiness exchange requests."""
+        requests.append(request)
+        status = authorized_status if "authorization" in request.headers else anonymous_status
+        return httpx.Response(status, content=AGENT_HEALTH_BODY)
+
+    probe = HTTPAgentHealthProbe(transport=httpx.MockTransport(handler))
+    if success:
+        await probe.check_authenticated(URL, token)
+    else:
+        with pytest.raises(SandboxAgentUnavailable) as error:
+            await probe.check_authenticated(URL, token)
+        assert token not in str(error.value)
+    assert all(str(request.url) == URL + "/healthz?warm_pool=1" for request in requests)
+    assert all(request.method == "GET" for request in requests)
+    assert "authorization" not in requests[0].headers
+    if anonymous_status == 401:
+        assert len(requests) == 2
+        assert requests[1].headers["authorization"] == "Bearer " + token
+    else:
+        assert len(requests) == 1
+
+
+@pytest.mark.anyio
+async def test_warm_pool_probe_rejects_unsafe_target_before_sending_token():
+    """The enhanced probe uses exactly the same strict loopback destination policy as public readiness."""
+    transport = ProbeTransport()
+    with pytest.raises(SandboxAgentUnavailable):
+        await HTTPAgentHealthProbe(transport=transport).check_authenticated("http://example.org:80", "t" * 43)
+    assert transport.requests == []

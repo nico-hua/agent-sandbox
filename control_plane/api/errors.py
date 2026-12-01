@@ -117,7 +117,7 @@ def domain_error_response(
         if error_type in _DOMAIN_RESPONSES:
             status, message, include_id = _DOMAIN_RESPONSES[error_type]
             data = {}
-            if include_id:
+            if include_id and error.sandbox_id is not None:
                 data["sandbox_id"] = error.sandbox_id
             workspace_id = getattr(error, "workspace_id", None)
             if status != 404 and workspace_id is not None:

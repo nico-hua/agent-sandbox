@@ -25,7 +25,7 @@ from control_plane.services.sandbox_queries import (
     SandboxQueries,
     identities_match,
     read_lifecycle_record,
-    require_sandbox_id,
+    require_public_instance,
 )
 from control_plane.storage.base import LifecycleStore, LifecycleStoreConflict
 
@@ -79,13 +79,13 @@ class EndpointAccess:
 
     async def get_endpoint(self, sandbox_id: str) -> SandboxEndpoint:
         """Deliver a verified entry with its original authentication mode and optional credential."""
-        require_sandbox_id(sandbox_id)
+        await require_public_instance(self._store, sandbox_id)
         endpoint = await self._runtime.get_endpoint(sandbox_id)
         if endpoint.sandbox_id != sandbox_id:
             raise SandboxEndpointUnavailable()
         if is_legacy_endpoint(endpoint):
             raise SandboxEndpointAuthRequired()
-        observed = await self._queries.get(sandbox_id)
+        observed = await self._queries.get(sandbox_id, physical_time=True)
         if observed.transaction_id is None:
             raise SandboxEndpointAuthUnavailable()
         try:

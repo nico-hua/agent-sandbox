@@ -201,7 +201,7 @@ async def test_inconsistent_workspace_is_rejected_without_release(tmp_path, corr
         else:
             connection.execute('UPDATE workspaces SET version = 0')
         connection.execute(
-            'INSERT INTO lifecycle_records VALUES (?, ?, 1, 2, 0, ?, ?)',
+            'INSERT INTO lifecycle_records VALUES (?, ?, 1, 2, 0, ?, ?, NULL)',
             (item.sandbox_id, item.transaction_id, 'pending', WORKSPACE_ID),
         )
     before = path.read_bytes()
@@ -259,5 +259,5 @@ async def test_sql_rejects_second_lifecycle_for_workspace(tmp_path):
         connection.execute('PRAGMA foreign_keys = ON')
         with pytest.raises(sqlite3.IntegrityError):
             connection.execute(
-                "INSERT INTO lifecycle_records SELECT 'second', 'other', created_at_us, expires_at_us, 0, 'pending', workspace_id FROM lifecycle_records",
+                "INSERT INTO lifecycle_records SELECT 'second', 'other', created_at_us, expires_at_us, 0, 'pending', workspace_id, NULL FROM lifecycle_records",
             )

@@ -18,12 +18,20 @@ def reserve_capacity(
 ) -> None:
     """Check both capacity limits and claim the original transaction under BEGIN IMMEDIATE."""
     check_reservations(connection)
-    if connection.execute("SELECT COUNT(*) FROM lifecycle_records").fetchone()[0] >= max_instances:
+    # A detached pool-owned reservation still occupies a managed instance slot.
+    count = connection.execute(
+        "SELECT (SELECT COUNT(*) FROM lifecycle_records) + COUNT(*) FROM warm_pool_entries p "
+        "WHERE NOT EXISTS (SELECT 1 FROM lifecycle_records l "
+        "WHERE l.sandbox_id = p.sandbox_id AND l.transaction_id = p.transaction_id)"
+    ).fetchone()[0]
+    if count >= max_instances:
         raise LifecycleInstanceLimitExceeded()
     identity = (record.sandbox_id, record.transaction_id)
     if connection.execute(
         "SELECT 1 FROM resource_reservations WHERE sandbox_id = ? AND transaction_id = ?", identity,
     ).fetchone() is not None:
+        raise LifecycleStoreConflict("already_exists")
+    if connection.execute("SELECT 1 FROM warm_pool_entries WHERE sandbox_id = ?", (record.sandbox_id,)).fetchone():
         raise LifecycleStoreConflict("already_exists")
     if budget.enabled:
         totals = connection.execute(

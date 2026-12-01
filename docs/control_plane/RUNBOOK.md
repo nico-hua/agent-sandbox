@@ -61,7 +61,7 @@ SSE 已开始的事件、文件下载的字节格式、用户应用响应及 Egr
 
 ## 数据库初始化
 
-控制面取得实际数据库路径的 RunLock 后，在写事务中将空库初始化为 schema 8。已有数据库必须是 schema 8，并通过完整 DDL、外键和预留记录校验。版本不匹配时启动失败，原文件保持完整。如需启用独立的新库，在 `control_plane/.env` 中将 `AGENT_SANDBOX_DATABASE_PATH` 指向新路径；旧实例仍归原数据库管理。
+控制面取得实际数据库路径的 RunLock 后，在写事务中将空库初始化为 schema 9。已有数据库必须是 schema 9，并通过完整 DDL、外键和预留记录校验。打开 v8 或其他版本时启动失败，原文件保持完整。管理 v8 实例须使用原版本控制面及原库。如需启用独立的新库，在 `control_plane/.env` 中将 `AGENT_SANDBOX_DATABASE_PATH` 指向新路径；旧实例仍归原数据库管理。
 
 ## 同库资源预算
 
@@ -97,7 +97,31 @@ SELECT sandbox_id, transaction_id FROM resource_reservations WHERE cpu_millis IS
 
 删除可能先于正在执行的创建返回。按实例 ID 和原事务 ID 查询 `resource_reservations` 可看到仍占用的额度。创建线程收尾并按原身份清理后自动释放。若迟到创建的补偿失败，待 Docker 可用后重试该实例的 DELETE；控制面会依据保存的原事务重新核验。重启会保留这些预留。
 
-若进程中断或 Docker 创建应答丢失，`creating = 1` 表示控制面仍缺少创建收尾证据。完整 pending 实例可走下文的离线恢复。其他情况保留预留及现有记录，删除可能返回 409。需要人工核实时，先停止使用该库的控制面，备份数据库，记录原实例 ID、事务 ID 和 Docker 操作证据。只有核实原创建调用已经结束，且 Docker daemon 不会再执行该事务的迟到写入，才可在持有该库 `SQLiteRunLock` 的离线维护会话中调用 `SQLiteLifecycleStore.settle_creation(sandbox_id, transaction_id, cleaned=False)`。此操作保留全部额度。随后重启控制面并重试原实例 DELETE，由 Runtime 执行精确清理和复查。若只能确认没有运行中的控制面或一次 Docker 查询为空，继续保留预留。
+若进程中断或 Docker 创建应答丢失，`creating = 1` 表示控制面仍缺少创建收尾证据。用户持有的完整 pending 实例可走下文的离线恢复。池持有的实例由预热池任务核验和清理。其他情况保留预留及现有记录，删除可能返回 409。需要人工核实时，先停止使用该库的控制面，备份数据库，记录原实例 ID、事务 ID 和 Docker 操作证据。只有核实原创建调用已经结束，且 Docker daemon 不会再执行该事务的迟到写入，才可在持有该库 `SQLiteRunLock` 的离线维护会话中调用 `SQLiteLifecycleStore.settle_creation(sandbox_id, transaction_id, cleaned=False)`。此操作保留全部额度。随后重启控制面并重试原实例 DELETE，由 Runtime 执行精确清理和复查。若只能确认没有运行中的控制面或一次 Docker 查询为空，继续保留预留。
+
+## 固定容量预热池
+
+在 `control_plane/.env` 设置 `AGENT_SANDBOX_WARM_POOL_SIZE=1` 并重启控制面，即会后台准备一个待领取实例。默认 0，范围 0～1024。需要本地 basic 和入口代理镜像，并保持 `AGENT_SANDBOX_INSTANCE_AUTH_ENABLED=true`。每个池成员占用一个实例名额、1500 毫核、320 MiB、96 个 PID 和两个容器的预算。若希望交付一个实例后还能立即补出一个，为两份成本留足容量。
+
+普通创建请求在有效规格为 basic、默认 CPU 和内存、私有默认卷及空出口白名单时可以命中。用户 TTL 从领取时开始。池空、显式复用工作区或其他规格走冷创建，沿用创建并发、实例数和预算错误。后台最多同时准备一个实例，失败后从 0.5 秒开始退避，最长 30 秒。
+
+可只读查看池归属及状态，不涉及入口凭据：
+
+```sql
+SELECT sandbox_id, transaction_id, state, ready_at_us FROM warm_pool_entries ORDER BY sandbox_id;
+```
+
+| 状态 | 运维含义 |
+| --- | --- |
+| `preparing` | 正在创建或核验 Docker 资源、入口和 Agent 认证。 |
+| `ready` | 已通过核验。`ready_at_us` 是最近核验时间（UTC 微秒）。 |
+| `cleaning` | 正在按原事务清理资源，名额和预算仍被占用。 |
+
+后台每 30 秒发起一轮复核，逐个检查就绪成员。领取只接受最近 60 秒的核验结果。领取成功后该行消失，原资源预留继续计费，实例进入公共列表并按原生命周期管理。
+
+控制面重启会重新核验未交付实例。将大小设为 0 或关闭新实例认证后重启，会排空池持有的资源及其私有卷。清理或创建结果仍不明确时，后台保留归属和预留并重试。可核对该事务的 Docker 资源及 `warm_pool_retry` 日志。
+
+真实验收使用本地两个镜像、独立临时库和测试自己的 Docker 资源，在 `control_plane/` 执行 `RUN_DOCKER_INTEGRATION=1 uv run --locked pytest -q tests/integration -k warm_pool`。用例实际领取原容器、通过 SDK 执行命令并检查补池。
 
 ## 离线恢复单个 pending 实例
 
@@ -124,7 +148,7 @@ uv run --project control_plane --locked python -m control_plane.ops.recover_pend
 | `skipped` | `workspace_binding_conflict`、`sandbox_identity_mismatch`、`sandbox_endpoint_unavailable`、`sandbox_endpoint_auth_unavailable` | 核对原工作区绑定、实例身份和入口。 |
 | `skipped` | `pending_record_changed` | 重读目标，确认当前记录和版本。 |
 | `failed` | `control_plane_busy` | 控制面或另一个运维进程正在持锁。待它退出后再执行。 |
-| `failed` | `control_plane_lock_failed`、`control_plane_configuration_invalid`、`sandbox_metadata_unavailable`、`docker_unavailable` | 检查本机锁、`.env`、已初始化的 schema 8 数据库或 Docker daemon。 |
+| `failed` | `control_plane_lock_failed`、`control_plane_configuration_invalid`、`sandbox_metadata_unavailable`、`docker_unavailable` | 检查本机锁、`.env`、已初始化的 schema 9 数据库或 Docker daemon。 |
 | `failed` | `sandbox_query_failed`、`sandbox_recovery_failed` | 本次核验失败。用诊断接口复查目标资源与归属。 |
 | `failed` | `pending_activation_uncertain`、`pending_recovery_interrupted` | 重新查询实际管理状态。提交可能已经完成。 |
 

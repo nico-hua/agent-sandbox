@@ -63,6 +63,22 @@ def test_factory_requires_no_python_options():
         create_app(reaper_enabled=False)
 
 
+@pytest.mark.parametrize("value, expected", [("", 0), ("0", 0), ("1", 1), ("1024", 1024)])
+def test_warm_pool_size_from_trusted_env(monkeypatch, tmp_path, value, expected):
+    """Read the fixed pool target at assembly and allow explicitly disabling it."""
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"AGENT_SANDBOX_WARM_POOL_SIZE={value}\n", encoding="utf-8")
+    monkeypatch.setattr(config, "ENV_FILE", env_file)
+    assert config.ControlPlaneSettings.from_env().warm_pool_size == expected
+
+
+@pytest.mark.parametrize("value", [-1, 1025, True, "1", 1.5])
+def test_invalid_warm_pool_size(value):
+    """Reject invalid pool bounds and implicit integer conversions."""
+    with pytest.raises(ValueError, match="warm_pool_size"):
+        config.ControlPlaneSettings(warm_pool_size=value)
+
+
 def test_dotenv_rejects_unavailable_runtime(monkeypatch, tmp_path):
     """Reject an unsupported runtime choice before attempting to use Docker."""
     env_file = tmp_path / ".env"

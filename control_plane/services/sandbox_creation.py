@@ -107,7 +107,7 @@ class SandboxCreation:
         """Identify the local creator that will settle this exact pending transaction."""
         return (record.sandbox_id, record.transaction_id) in self._running
 
-    async def run(self, spec: SandboxSpec, *, workspace_id: str | None) -> SandboxCreateResult:
+    async def run(self, spec: SandboxSpec, *, workspace_id: str | None, pool_target: int = 0) -> SandboxCreateResult:
         """Persist, create and activate one admitted specification, including any compensation."""
         if workspace_id is not None:
             binding = await self._workspaces.prepare_binding(workspace_id, spec)
@@ -126,6 +126,7 @@ class SandboxCreation:
         )
         await self._prewrite(
             record, creation_cost(spec.resources, spec.network), spec.workspace, credential=credential,
+            pool_target=pool_target,
         )
         identity = sandbox_id, spec.transaction_id
         self._running.add(identity)
@@ -148,13 +149,14 @@ class SandboxCreation:
 
     async def _prewrite(
         self, record: SandboxLifecycleRecord, cost: ResourceCost, workspace: WorkspaceBinding | None = None,
-        *, credential: SandboxAccessCredential | None = None,
+        *, credential: SandboxAccessCredential | None = None, pool_target: int = 0,
     ) -> None:
         """Finish the pending write before resource creation, settling and compensating cancellation."""
         if workspace is None:
             operation = self._store.create(
                 record, credential=credential, max_instances=self._max_instances,
                 cost=cost, budget=self._resource_budget,
+                **({"pool_target": pool_target} if pool_target else {}),
             )
         else:
             operation = self._store.create_with_workspace(

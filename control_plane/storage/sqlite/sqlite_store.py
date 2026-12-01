@@ -4,16 +4,18 @@ import asyncio
 import math
 import os
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import time_ns
 
 from control_plane.domain.endpoint import SandboxAccessCredential
-from control_plane.domain.resources import ResourceBudget, ResourceCost
 from control_plane.domain.pagination import encode_list_cursor
+from control_plane.domain.resources import ResourceBudget, ResourceCost
 from control_plane.domain.sandbox import (
+    WARM_POOL_READY_MAX_AGE_SECONDS,
     SandboxLifecycleRecord,
     SandboxListPage,
     SandboxManagementState,
@@ -34,7 +36,10 @@ from control_plane.storage.base import (
     LifecycleStoreConflict,
     LifecycleStoreError,
 )
-from control_plane.storage.sqlite.reservations import reserve_capacity, settle_reservation
+from control_plane.storage.sqlite.reservations import (
+    reserve_capacity,
+    settle_reservation,
+)
 from control_plane.storage.sqlite.run_lock import ensure_private_directory
 from control_plane.storage.sqlite.schema import (
     LIFECYCLE_COLUMNS,
@@ -43,6 +48,9 @@ from control_plane.storage.sqlite.schema import (
 )
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+# A detached cleanup obligation still hides its ID from public management.
+_PUBLIC = "NOT EXISTS (SELECT 1 FROM warm_pool_entries p WHERE p.sandbox_id = lifecycle_records.sandbox_id)"
+_PUBLIC_CREATED = "COALESCE(claimed_at_us, created_at_us)"
 
 
 def _validate_credential(record: SandboxLifecycleRecord, credential: SandboxAccessCredential | None) -> None:
@@ -103,6 +111,7 @@ def _record(row: sqlite3.Row) -> SandboxLifecycleRecord:
             version=row["version"],
             management_state=row["management_state"],
             workspace_id=row["workspace_id"],
+            claimed_at=None if row["claimed_at_us"] is None else _EPOCH + timedelta(microseconds=row["claimed_at_us"]),
         )
     except (ValueError, TypeError, OverflowError, KeyError) as error:
         raise LifecycleStoreError() from error
@@ -160,17 +169,123 @@ class SQLiteLifecycleStore:
     async def create(
         self, record: SandboxLifecycleRecord, *, credential: SandboxAccessCredential | None = None,
         max_instances: int = 10, cost: ResourceCost | None = None, budget: ResourceBudget = ResourceBudget(),
+        pool_target: int = 0,
     ) -> None:
         """Prewrite a pending identity within the strict total-instance bound."""
         if record.workspace_id is not None:
             raise ValueError("explicit workspaces require atomic acquisition")
         if record.version != 0:
             raise ValueError("initial lifecycle version must be zero")
-        if record.management_state != "pending":
+        if record.management_state != "pending" or record.claimed_at is not None:
             raise ValueError("initial management_state must be pending")
         _validate_instance_limit(max_instances)
         _validate_credential(record, credential)
-        await asyncio.to_thread(self._create_sync, record, credential, max_instances, cost, budget)
+        if type(pool_target) is not int or not 0 <= pool_target <= 1024:
+            raise ValueError("pool_target must be an integer between 0 and 1024")
+        if pool_target:
+            if credential is None or cost is None:
+                raise ValueError("pool prewrite requires a credential and full cost")
+            await asyncio.to_thread(self._create_sync, record, credential, max_instances, cost, budget, pool_target)
+        else:
+            await asyncio.to_thread(self._create_sync, record, credential, max_instances, cost, budget)
+
+    async def get_pool_entries(self) -> list[tuple[str, str, str]]:
+        """List the exact identities owned by the pool for inventory and cleanup."""
+        return await asyncio.to_thread(self._get_pool_entries_sync)
+
+    def _get_pool_entries_sync(self) -> list[tuple[str, str, str]]:
+        """Read a consistent private inventory, including detached reservations."""
+        with self._connection() as connection:
+            return [(row[0], row[1], row[2]) for row in connection.execute(
+                "SELECT sandbox_id, transaction_id, state FROM warm_pool_entries ORDER BY sandbox_id"
+            )]
+
+    async def is_pool_owned(self, sandbox_id: str) -> bool:
+        """Look up a private ID independently of its lifecycle row."""
+        _identity(sandbox_id)
+        return await asyncio.to_thread(self._is_pool_owned_sync, sandbox_id)
+
+    def _is_pool_owned_sync(self, sandbox_id: str) -> bool:
+        """Check pool membership through the reservation-backed primary key."""
+        with self._connection() as connection:
+            return connection.execute(
+                "SELECT 1 FROM warm_pool_entries WHERE sandbox_id = ?", (sandbox_id,),
+            ).fetchone() is not None
+
+    async def set_pool_state(
+        self, sandbox_id: str, transaction_id: str, *, expected_state: str, state: str,
+    ) -> bool:
+        """Publish a ready instance or acquire cleanup ownership before touching Docker."""
+        _identity(sandbox_id, transaction_id)
+        if (expected_state, state) not in {
+            ("preparing", "ready"), ("preparing", "cleaning"), ("ready", "preparing"), ("ready", "cleaning"),
+        }:
+            raise ValueError("invalid pool state transition")
+        return await asyncio.to_thread(self._set_pool_state_sync, sandbox_id, transaction_id, expected_state, state)
+
+    def _set_pool_state_sync(self, sandbox_id: str, transaction_id: str, expected: str, state: str) -> bool:
+        """A claim and a cleanup compete for the same exact, ready ownership row."""
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if state == "ready":
+                item = _load(connection, sandbox_id)
+                if item is None or item.transaction_id != transaction_id or item.management_state != "active":
+                    return False
+            updated = connection.execute(
+                "UPDATE warm_pool_entries SET state = ?, ready_at_us = ? "
+                "WHERE sandbox_id = ? AND transaction_id = ? AND state = ?",
+                (state, time_ns() // 1000 if state == "ready" else None, sandbox_id, transaction_id, expected),
+            )
+            return updated.rowcount == 1
+
+    async def reset_pool_ready(self) -> None:
+        """Prevent claims on stale ready entries until restart reconciliation succeeds."""
+        await asyncio.to_thread(self._reset_pool_ready_sync)
+
+    def _reset_pool_ready_sync(self) -> None:
+        """Invalidate only pool-owned readiness in one SQLite write."""
+        with self._connection() as connection:
+            connection.execute("UPDATE warm_pool_entries SET state = 'preparing', ready_at_us = NULL WHERE state = 'ready'")
+
+    async def claim_pool(
+        self, now: datetime | Callable[[], datetime], ttl_seconds: int,
+    ) -> SandboxLifecycleRecord | None:
+        """Assign a verified instance exactly once and start its lease after acquiring the write lock."""
+        if type(ttl_seconds) is not int or not 1 <= ttl_seconds <= 86400:
+            raise ValueError("ttl_seconds must be an integer between 1 and 86400")
+        return await asyncio.to_thread(self._claim_pool_sync, now, ttl_seconds)
+
+    def _claim_pool_sync(
+        self, now: datetime | Callable[[], datetime], ttl_seconds: int,
+    ) -> SandboxLifecycleRecord | None:
+        """Publish one active identity without changing its credential, creation time or reservation."""
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            checked_us = time_ns() // 1000
+            earliest_us = checked_us - WARM_POOL_READY_MAX_AGE_SECONDS * 1_000_000
+            chosen = connection.execute(
+                "SELECT p.sandbox_id, p.transaction_id, l.created_at_us FROM warm_pool_entries p "
+                "JOIN lifecycle_records l USING (sandbox_id, transaction_id) "
+                "WHERE p.state = 'ready' AND l.management_state = 'active' AND p.ready_at_us BETWEEN ? AND ? "
+                "ORDER BY l.created_at_us, p.sandbox_id LIMIT 1", (earliest_us, checked_us),
+            ).fetchone()
+            if chosen is None:
+                return None
+            claimed_at = now() if callable(now) else now
+            if _microseconds(claimed_at) < chosen["created_at_us"]:
+                # With the oldest candidate still in the future, no lease can start yet.
+                return None
+            expires_at = claimed_at + timedelta(seconds=ttl_seconds)
+            identity = chosen["sandbox_id"], chosen["transaction_id"]
+            row = connection.execute(
+                "UPDATE lifecycle_records SET claimed_at_us = ?, expires_at_us = ?, version = version + 1 "
+                f"WHERE sandbox_id = ? AND transaction_id = ? RETURNING {LIFECYCLE_COLUMNS}",
+                (_microseconds(claimed_at), _microseconds(expires_at), *identity),
+            ).fetchone()
+            connection.execute(
+                "DELETE FROM warm_pool_entries WHERE sandbox_id = ? AND transaction_id = ?", identity,
+            )
+            return _record(row)
 
     async def list_sandboxes(self, *, limit: int = 20, cursor: str | None = None) -> SandboxListPage:
         """Validate the position before opening a thread-local read transaction."""
@@ -181,18 +296,18 @@ class SQLiteLifecycleStore:
         """Select only public columns and limit+1 rows, sharing a snapshot with the total count."""
         with self._connection() as connection:
             connection.execute("BEGIN")
-            count = connection.execute("SELECT COUNT(*) FROM lifecycle_records").fetchone()[0]
-            condition = "" if position is None else " WHERE (created_at_us, sandbox_id) > (?, ?)"
+            count = connection.execute(f"SELECT COUNT(*) FROM lifecycle_records WHERE {_PUBLIC}").fetchone()[0]
+            condition = "" if position is None else f" AND ({_PUBLIC_CREATED}, sandbox_id) > (?, ?)"
             parameters = (limit + 1,) if position is None else (*position, limit + 1)
             rows = connection.execute(
-                "SELECT sandbox_id, management_state, created_at_us, expires_at_us, workspace_id "
-                "FROM lifecycle_records" + condition + " ORDER BY created_at_us, sandbox_id LIMIT ?",
+                f"SELECT sandbox_id, management_state, {_PUBLIC_CREATED} AS visible_created_us, expires_at_us, workspace_id "
+                f"FROM lifecycle_records WHERE {_PUBLIC}{condition} ORDER BY visible_created_us, sandbox_id LIMIT ?",
                 parameters,
             ).fetchall()
             try:
                 items = tuple(SandboxManagementSummary(
                     row["sandbox_id"], row["management_state"],
-                    _EPOCH + timedelta(microseconds=row["created_at_us"]),
+                    _EPOCH + timedelta(microseconds=row["visible_created_us"]),
                     _EPOCH + timedelta(microseconds=row["expires_at_us"]), row["workspace_id"],
                 ) for row in rows[:limit])
             except (ValueError, TypeError, OverflowError) as error:
@@ -368,6 +483,7 @@ class SQLiteLifecycleStore:
     def _create_sync(
         self, record: SandboxLifecycleRecord, credential: SandboxAccessCredential | None = None,
         max_instances: int = 10, cost: ResourceCost | None = None, budget: ResourceBudget = ResourceBudget(),
+        pool_target: int = 0,
     ) -> None:
         """Serialize capacity check and pending/credential insertion without replacing identities."""
         with self._connection() as connection:
@@ -375,8 +491,18 @@ class SQLiteLifecycleStore:
             if _load(connection, record.sandbox_id) is not None:
                 raise LifecycleStoreConflict("already_exists")
             reserve_capacity(connection, record, max_instances, cost, budget)
+            if pool_target:
+                count, preparing = connection.execute(
+                    "SELECT COUNT(*), COUNT(*) FILTER (WHERE state = 'preparing') FROM warm_pool_entries"
+                ).fetchone()
+                if count >= pool_target or preparing:
+                    raise LifecycleStoreConflict("state_conflict")
+                connection.execute(
+                    "INSERT INTO warm_pool_entries (sandbox_id, transaction_id, state) VALUES (?, ?, 'preparing')",
+                    (record.sandbox_id, record.transaction_id),
+                )
             connection.execute(
-                f"INSERT INTO lifecycle_records ({LIFECYCLE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                f"INSERT INTO lifecycle_records ({LIFECYCLE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
                 (record.sandbox_id, record.transaction_id, _microseconds(record.created_at),
                  _microseconds(record.expires_at), record.version, record.management_state, record.workspace_id),
             )
@@ -461,7 +587,7 @@ class SQLiteLifecycleStore:
             row = connection.execute(
                 "UPDATE lifecycle_records SET management_state = 'deleting', version = version + 1 "
                 "WHERE sandbox_id = ? AND transaction_id = ? AND version = ? "
-                "AND management_state = 'active' AND expires_at_us <= ? "
+                f"AND management_state = 'active' AND expires_at_us <= ? AND {_PUBLIC} "
                 f"RETURNING {LIFECYCLE_COLUMNS}",
                 (sandbox_id, transaction_id, expected_version, now_us),
             ).fetchone()
@@ -496,7 +622,7 @@ class SQLiteLifecycleStore:
         """Use integer comparison, stable index order and SQL LIMIT for expired records."""
         with self._connection() as connection:
             rows = connection.execute(
-                f"SELECT {LIFECYCLE_COLUMNS} FROM lifecycle_records WHERE expires_at_us <= ? "
+                f"SELECT {LIFECYCLE_COLUMNS} FROM lifecycle_records WHERE {_PUBLIC} AND expires_at_us <= ? "
                 "ORDER BY expires_at_us, sandbox_id LIMIT ?", (now_us, limit),
             ).fetchall()
             return [_record(row) for row in rows]
@@ -506,8 +632,8 @@ class SQLiteLifecycleStore:
         with self._connection() as connection:
             rows = connection.execute(
                 f"SELECT {LIFECYCLE_COLUMNS} FROM lifecycle_records "
-                "WHERE (management_state = 'active' AND expires_at_us <= ?) "
-                "OR management_state = 'deleting' "
+                f"WHERE {_PUBLIC} AND ((management_state = 'active' AND expires_at_us <= ?) "
+                "OR management_state = 'deleting') "
                 "ORDER BY expires_at_us, sandbox_id LIMIT ?", (now_us, limit),
             ).fetchall()
             return [_record(row) for row in rows]
@@ -516,7 +642,7 @@ class SQLiteLifecycleStore:
         """Select only this pending batch with stable integer-microsecond creation ordering."""
         with self._connection() as connection:
             rows = connection.execute(
-                f"SELECT {LIFECYCLE_COLUMNS} FROM lifecycle_records WHERE management_state = 'pending' "
+                f"SELECT {LIFECYCLE_COLUMNS} FROM lifecycle_records WHERE {_PUBLIC} AND management_state = 'pending' "
                 "ORDER BY created_at_us, sandbox_id LIMIT ?", (limit,),
             ).fetchall()
             return [_record(row) for row in rows]
@@ -702,7 +828,7 @@ class SQLiteLifecycleStore:
         if type(binding) is not WorkspaceBinding:
             raise ValueError("binding must be WorkspaceBinding")
         WorkspaceBinding(**binding.__dict__)
-        if (record.version != 0 or record.management_state != "pending"
+        if (record.version != 0 or record.management_state != "pending" or record.claimed_at is not None
             or record.sandbox_id != binding.sandbox_id or record.transaction_id != binding.transaction_id
             or record.workspace_id != binding.workspace_id or binding.version != expected_workspace_version + 1):
             raise LifecycleStoreConflict("workspace_conflict")
@@ -737,7 +863,7 @@ class SQLiteLifecycleStore:
             if cursor.rowcount != 1:
                 raise LifecycleStoreConflict("workspace_conflict")
             connection.execute(
-                f"INSERT INTO lifecycle_records ({LIFECYCLE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                f"INSERT INTO lifecycle_records ({LIFECYCLE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
                 (record.sandbox_id, record.transaction_id, _microseconds(record.created_at),
                  _microseconds(record.expires_at), 0, "pending", binding.workspace_id),
             )

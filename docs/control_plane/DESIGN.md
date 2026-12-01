@@ -36,7 +36,7 @@ HTTP 层负责请求解析、认证、响应和错误映射，通过 `SandboxSer
 
 `SandboxQueries` 核对运行时观察与 SQLite 元数据的身份，并合并期限或探测 Agent 就绪。`EndpointAccess` 在核验原事务和代理凭据摘要后交付入口。`WorkspaceService` 编排独立卷操作，SQLite Store 在同一连接和事务内更新实例、凭据及占用。`SandboxMaintenance` 调度回收与启动时受控 pending 恢复，过期删除通过 `SandboxService` 的实例锁和认领流程执行。启动恢复在接收请求前运行，通过原版本 CAS 确认 pending。
 
-启动顺序为管理员 key 核验、取得 RunLock、初始化或核验 v8、可选的单批 pending 恢复、启动回收、接收 HTTP。关闭时等待回收的当前候选收尾，再释放锁。根 `/readyz` 只执行只读 Docker `ping()`；ping transport timeout 为 0.5 秒，其他 Docker 操作为 5 秒。根就绪与实例只读查询配置各自独立的默认 1 秒等待预算。同步客户端在各自线程内创建与关闭，等待预算可能包含收尾耗时。
+启动顺序为管理员 key 核验、取得 RunLock、初始化或核验 v9、可选的单批 pending 恢复、重置池成员的就绪标记、启动补池和回收、接收 HTTP。关闭时等待当前回收及补池操作收尾，再释放锁。根 `/readyz` 只执行只读 Docker `ping()`；ping transport timeout 为 0.5 秒，其他 Docker 操作为 5 秒。根就绪与实例只读查询配置各自独立的默认 1 秒等待预算。同步客户端在各自线程内创建与关闭，等待预算可能包含收尾耗时。
 
 ### SQLite 单实例运行保护
 
@@ -139,7 +139,7 @@ io.agent-sandbox.transaction-id=<transaction_id>
 io.agent-sandbox.resource=container|network|workspace|proxy|ingress|egress
 ```
 
-Service 支持注入时钟，每次创建在写 pending、调用 Runtime 前只读取一次带时区时间并归一化为 UTC。`created_at` 为该时间，`expires_at = created_at + ttl_seconds`，默认 TTL 为 1800 秒。Runtime 接收已计算值，不自行取时，将同一对初始时间标签写入本次实例自有资源：
+Service 支持注入时钟，每次准备物理实例时，在写 pending、调用 Runtime 前读取一次带时区时间并归一化为 UTC。`created_at` 为该时间，`expires_at = created_at + ttl_seconds`，默认 TTL 为 1800 秒。Runtime 接收已计算值，不自行取时，将同一对初始时间标签写入本次实例自有资源：
 
 ```text
 io.agent-sandbox.created-at=<RFC 3339 UTC created_at>
@@ -150,7 +150,7 @@ io.agent-sandbox.expires-at=<RFC 3339 UTC expires_at>
 
 ### SQLite schema 与状态
 
-默认存储为 `control_plane/.local/lifecycle.sqlite3`。schema **8** 包含生命周期、凭据、独立工作区及其唯一占用，以及按实例和原事务独立保存的资源预留。初始化支持空新库和经核验的同版本库。
+默认存储为 `control_plane/.local/lifecycle.sqlite3`。schema **9** 包含生命周期、凭据、独立工作区及其唯一占用，以及按实例和原事务独立保存的资源预留。初始化支持空新库和经核验的同版本库。
 
 记录包含不可变的 `sandbox_id`、`transaction_id`、`created_at`，以及可更新的 `expires_at`、`management_state` 和从 0 开始的 `version`。时间存储和比较使用整数 UTC 微秒，避免浮点时间戳或字符串排序损失精度。更新期限、状态迁移和删除均核对事务 ID 与预期版本；成功更新或状态迁移递增版本，已经处于 `deleting` 的精确版本重试保持原版本。旧版本不能覆盖新值，也不能通过刷新版本接管替代记录。
 
@@ -164,7 +164,15 @@ pending（version 0） → active → deleting → 移除记录
 
 ## 生命周期流程
 
-### 创建与确认
+### 固定容量预热池
+
+受同库 RunLock 保护的单个后台任务调用与前台相同的创建准入。`warm_pool_entries` 按 sandbox ID 和原事务关联资源预留，与 pending 一起写入。预留是池归属的外键父记录，未确认清理的孤立预留仍有明确持有者。目标容量由可信配置决定。
+
+从 preparing 转为 ready 前，后台核对 Docker 完整资源、原事务、物理创建时间、私有卷和入口凭据，随后在受保护的 Agent 健康路径验证匿名请求被拒且原 Token 能通过。启动后重新执行核验。就绪成员按 30 秒间隔逐个复核，领取事务要求核验时间在最近 60 秒内。失败的成员转为 cleaning，由后台按原事务清理并重试。
+
+匹配请求在 `BEGIN IMMEDIATE` 内独占一个 ready 成员、记录领取时间、更新租期并移除池归属。交接全程没有 Docker 或网络 I/O，原事务、凭据和预算沿用。领取时间作为公开创建时间，原物理时间继续用于标签与 endpoint 核验。首次交付后，补池使用全新实例和私有卷。
+
+### 冷创建与确认
 
 1. HTTP 层按实际字节有界读取最多 4 KiB，允许空请求或受约束 JSON；检查结构和字段，交由不可变 `SandboxCreateOptions`、`SandboxResources`、`SandboxNetwork` 严格校验数值和域名策略。Service 的无参数 `create()` 保持默认配置，接受选项时再次校验，并确认环境名在本 Service 的不可变注册集合中，然后非阻塞申请创建额度。满额抛出 `SandboxCreateCapacityExceeded`，HTTP 返回固定 429 `sandbox_create_capacity_exceeded`；只有准入成功后才生成身份、采样初始时间。
 2. Service 按创建策略为受保护实例用 `secrets.token_urlsafe(32)` 生成独立 Token；Store 在 `BEGIN IMMEDIATE` 内检查全部生命周期记录数量，再与 `pending`、版本 0 的记录及可选工作区占用原子写入。达到 `max_instances` 时不写入任何一项，Service 返回独立的实例总量 429。插入失败或 ID 冲突不调用 Runtime，也不创建 Docker 资源。
@@ -182,13 +190,13 @@ SQLite 与 Docker 没有跨系统原子事务。SQL 回滚不能撤销 Docker �
 
 ### 受管实例总量
 
-实例名额直接由 `lifecycle_records` 表示，没有额外计数器表或内存总量计数。普通和显式绑定创建分别通过 `Store.create(..., max_instances=...)`、`create_with_workspace(..., max_instances=...)`；两者在同一写事务内执行数量检查及插入，工作区占用、版本和凭据一起提交或回滚，不在 SQL 事务内访问 Docker。独立连接竞争最后一个名额时由 SQLite 串行决定，不能先在 Service 查询数量再插入。
+实例名额按生命周期记录及仍由池持有的孤立预留计算，没有额外计数器表或内存总量计数。普通和显式绑定创建分别通过 `Store.create(..., max_instances=...)`、`create_with_workspace(..., max_instances=...)`；两者在同一写事务内执行数量检查及插入，工作区占用、版本和凭据一起提交或回滚，不在 SQL 事务内访问 Docker。独立连接竞争最后一个名额时由 SQLite 串行决定，不能先在 Service 查询数量再插入。
 
 所有 pending/active/deleting、旧记录、暂停、停止和到期未清理实例均占名额。成功创建只释放本次创建并发额度，不释放实例名额；结果不明或清理失败同样保留名额。只有原事务／版本保护的生命周期删除成功才释放，凭据和工作区占用沿原事务清理。取消仍等待已开始的 SQLite/Runtime 操作与关键收尾；迟到提交或确认丢失不靠内存计数猜测结果。
 
 Store 以独立 `LifecycleInstanceLimitExceeded` 表示预期的满额结果，Service 映射为 `SandboxInstanceLimitExceeded`，HTTP 固定 429 `sandbox_instance_limit_exceeded`；不被元数据不可用或工作区冲突分支吞掉。SQLite busy、损坏和 I/O 错误保留原元数据错误。被取消的等待若最终确认未获名额，则按原取消语义结束，不清理其他事务。
 
-重建应用从已有记录自然恢复；降低上限只阻止创建，不驱逐实例，也不限制查询、续期、暂停／恢复、删除和回收。独立工作区、保留卷、无记录遗留和其他数据库不在计数范围；资源预算单独按原创建事务计数，包含生命周期记录消失后仍待确认清理的预留。
+重建应用从已有记录自然恢复；降低上限只阻止创建，不驱逐实例，也不限制查询、续期、暂停／恢复、删除和回收。独立工作区、保留卷、缺少池归属和生命周期记录的遗留实例，以及其他数据库不在实例名额的计数范围；资源预算单独按原创建事务计数，包含生命周期记录消失后仍待确认清理的预留。
 
 ### 可信自定义环境注册
 
@@ -240,9 +248,9 @@ Runtime 只读检查 `container`、`proxy`、`egress`、`network`、`ingress`、
 
 ### 受管实例发现与分页
 
-`GET /v1/sandboxes` 经管理员认证后，沿 API → `SandboxService.list_sandboxes()` → `LifecycleStore.list_sandboxes()` 读取公开管理摘要。列表不访问 Runtime、凭据表或工作区详情，不探测资源，不改变状态、版本与期限。返回的 `management_state` 来自数据库，不能解释为运行或健康状态；所有生命周期记录都可见，计数与实例总量准入一致。
+`GET /v1/sandboxes` 经管理员认证后，沿 API → `SandboxService.list_sandboxes()` → `LifecycleStore.list_sandboxes()` 读取公开管理摘要。列表不访问 Runtime、凭据表或工作区详情，不探测资源，不改变状态、版本与期限。返回的 `management_state` 来自数据库，不能解释为运行或健康状态；池持有的记录对公共接口与离线恢复隐藏，公共计数仅含可见记录。
 
-Store 在线程内以独立连接开始短暂 `BEGIN` 读事务，先统计全部记录，再按 `(created_at_us, sandbox_id)` 做排他位置查询，SQL `LIMIT limit+1`；两次查询共享快照，不在事务内等待网络。摘要 SELECT 只包含公开 ID、状态、时间和可空 `workspace_id`，不读取事务 ID、Token 或内部资源标识。Service 添加当前 `_max_instances`，已有记录超过上限仍是合法结果。不新增表、索引或 schema 升级。
+Store 在线程内以独立连接开始短暂 `BEGIN` 读事务，先统计可见记录，再按公开创建时间与 sandbox ID 做排他位置查询，SQL `LIMIT limit+1`；两次查询共享快照，不在事务内等待网络。摘要 SELECT 只包含公开 ID、状态、时间和可空 `workspace_id`，不读取事务 ID、Token 或内部资源标识。Service 添加当前 `_max_instances`，已有记录超过上限仍是合法结果。不新增表、索引或 schema 升级。
 
 默认每页 20，上限 100。游标最多 256 ASCII 字符，采用 `v1.` 与无 padding 的 URL-safe Base64，紧凑 JSON 保存 `[整数 epoch 微秒, sandbox_id]`；严格校验版本、规范编码、类型和 datetime 范围后，将位置作为 SQL 参数。无后页返回 null；锚点消失不影响继续。分页没有持久会话或签名，多次翻页不保证同一快照。
 
@@ -419,7 +427,7 @@ Docker 低层 create 响应返回后，先记录资源精确 ID，再进行可�
 
 显式工作区是独立对象，不属于实例创建事务自有资源。Service 经 Runtime 固定所选环境镜像 ID，写入 pending 工作区身份，再初始化卷并确认 available；失败与取消结果不明时保留身份用于诊断，不猜测或接管未知卷。创建令牌、精确卷名和镜像 ID 持久化，公开 API 只提供 ID、状态、持有者和创建时间。
 
-schema 8 通过 `lifecycle_records.workspace_id` 的可空外键和唯一约束表达独立工作区占用。在同一个读事务中关联 `workspaces` 重建 `WorkspaceBinding`。工作区身份和占用期间的版本由触发器保护。占用实例的 pending 写入与工作区版本递增共享一个 `BEGIN IMMEDIATE` 事务。删除时以原实例事务和版本核验持有者，并将删除实例记录与递增工作区版本一起提交。创建失败、取消、删除失败、pending 核验和控制面重启仍通过实际生命周期记录保留占用。
+schema 9 通过 `lifecycle_records.workspace_id` 的可空外键和唯一约束表达独立工作区占用。在同一个读事务中关联 `workspaces` 重建 `WorkspaceBinding`。工作区身份和占用期间的版本由触发器保护。占用实例的 pending 写入与工作区版本递增共享一个 `BEGIN IMMEDIATE` 事务。删除时以原实例事务和版本核验持有者，并将删除实例记录与递增工作区版本一起提交。创建失败、取消、删除失败、pending 核验和控制面重启仍通过实际生命周期记录保留占用。
 
 同一 Service 的每实例锁覆盖显式绑定的创建关键阶段与删除，避免 pending 创建仍在进行时被误当作空实例回收。Runtime 的 expected_workspace 独立于生命周期版本，绑定即使主容器已不存在也必须核验。查询、续期、暂停/恢复、pending 核验及恢复比对数据库绑定与实际挂载，不能只凭卷名或容器健康判断可用。
 

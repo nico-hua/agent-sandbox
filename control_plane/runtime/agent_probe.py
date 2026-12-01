@@ -8,6 +8,7 @@ import re
 import httpx
 
 from control_plane.common.async_tasks import settle_task
+from control_plane.domain.endpoint import _validate_access_token
 from control_plane.domain.errors import SandboxAgentUnavailable
 
 _MAX_BODY_BYTES = 4096
@@ -61,8 +62,21 @@ class HTTPAgentHealthProbe:
         self._transport = transport
 
     async def check(self, endpoint: str) -> None:
-        """Propagate cancellation to HTTP work and settle response/connection cleanup on all paths."""
-        target = _health_target(endpoint)
+        """Confirm the public anonymous health route through a verified loopback endpoint."""
+        await self._check(_health_target(endpoint), token=None)
+
+    async def check_authenticated(self, endpoint: str, token: str) -> None:
+        """Verify both sides of authentication using a read-only call to the Agent."""
+        try:
+            _validate_access_token(token)
+        except ValueError:
+            raise SandboxAgentUnavailable() from None
+        # Ingress allows anonymous GET only for the literal raw URI /healthz.
+        # A fixed query selects the same read-only handler behind authentication.
+        await self._check(_health_target(endpoint) + "?warm_pool=1", token=token)
+
+    async def _check(self, target: str, *, token: str | None) -> None:
+        """Bound the complete check and settle response/connection cleanup on cancellation."""
         try:
             client = httpx.AsyncClient(
                 timeout=self._timeout, transport=self._transport, trust_env=False,
@@ -74,7 +88,14 @@ class HTTPAgentHealthProbe:
                 # Per-network-operation timeouts alone cannot bound a trickling body.
                 # This probe cap is separate from the API's complete query/entry/HTTP deadline.
                 async with asyncio.timeout(self._timeout):
-                    response = await client.send(client.build_request("GET", target), stream=True)
+                    request = client.build_request("GET", target)
+                    if token is not None:
+                        response = await client.send(request, stream=True)
+                        if response.status_code != 401:
+                            raise SandboxAgentUnavailable()
+                        await response.aclose()
+                        request = client.build_request("GET", target, headers={"Authorization": "Bearer " + token})
+                    response = await client.send(request, stream=True)
                     if response.status_code != 200:
                         raise SandboxAgentUnavailable()
                     if response.headers.get("content-encoding", "identity").strip().lower() != "identity":

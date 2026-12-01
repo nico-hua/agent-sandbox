@@ -52,6 +52,17 @@ async def read_lifecycle_record(store: LifecycleStore, sandbox_id: str) -> Sandb
         raise SandboxMetadataUnavailable(sandbox_id) from error
 
 
+async def require_public_instance(store: LifecycleStore, sandbox_id: str) -> None:
+    """Check durable pool ownership before any public operation, including legacy Docker fallback."""
+    require_sandbox_id(sandbox_id)
+    try:
+        hidden = await store.is_pool_owned(sandbox_id)
+    except Exception as error:
+        raise SandboxMetadataUnavailable(sandbox_id) from error
+    if hidden:
+        raise SandboxNotFound()
+
+
 class SandboxQueries:
     """Reconcile read snapshots without changing lifecycle metadata."""
 
@@ -75,10 +86,13 @@ class SandboxQueries:
             raise SandboxListUnavailable() from error
         return SandboxListResult(page.items, page.next_cursor, page.managed_count, self._max_instances)
 
-    async def get(self, sandbox_id: str) -> SandboxQueryResult:
+    async def get(self, sandbox_id: str, *, physical_time: bool = False) -> SandboxQueryResult:
         """Read runtime facts and merge persisted expiration only after matching identities."""
-        require_sandbox_id(sandbox_id)
+        await require_public_instance(self._store, sandbox_id)
         observed = await self._runtime.get(sandbox_id)
+        # A pool preparation can prewrite its ownership between the first
+        # visibility check and Docker's observation of a newly allocated ID.
+        await require_public_instance(self._store, sandbox_id)
         record = await read_lifecycle_record(self._store, sandbox_id)
         if record is None:
             if observed.workspace_id is not None:
@@ -89,7 +103,10 @@ class SandboxQueries:
         if not identities_match(sandbox_id, record, observed):
             raise SandboxMetadataConflict(sandbox_id)
         await self._workspaces.verify_observed(record, observed)
-        return replace(observed, expires_at=record.expires_at)
+        return replace(
+            observed, created_at=record.created_at if physical_time else record.claimed_at or record.created_at,
+            expires_at=record.expires_at,
+        )
 
     async def check_ready(self, sandbox_id: str) -> SandboxReadyResult:
         """Verify runtime and metadata, then check the Agent through its verified local entry."""

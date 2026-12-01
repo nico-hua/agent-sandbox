@@ -73,12 +73,12 @@ async def test_initialize_repeats_without_losing_records(tmp_path: Path) -> None
     assert await store.get("sandbox-a") == make_record()
     connection = sqlite3.connect(database)
     try:
-        assert connection.execute("PRAGMA user_version").fetchone() == (8,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (9,)
         assert {row[0] for row in connection.execute(
             "SELECT name FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'"
         )} == {
             "lifecycle_records", "lifecycle_expiration_idx", "endpoint_credentials", "workspaces",
-            "workspace_update_guard", "lifecycle_workspace_guard", "resource_reservations",
+            "workspace_update_guard", "lifecycle_workspace_guard", "resource_reservations", "warm_pool_entries",
         }
     finally:
         connection.close()
@@ -511,7 +511,7 @@ async def test_current_version_with_missing_or_wrong_schema_is_rejected(
         if existing_table:
             connection.execute("CREATE TABLE lifecycle_records (value TEXT)")
             connection.execute("INSERT INTO lifecycle_records VALUES (?)", ("preserve me",))
-        connection.execute("PRAGMA user_version = 8")
+        connection.execute("PRAGMA user_version = 9")
         connection.commit()
     finally:
         connection.close()
@@ -835,11 +835,12 @@ async def test_same_version_schema_changes_are_rejected_before_modification(
                     expires_at_us INTEGER NOT NULL,
                     version INTEGER NOT NULL,
                     management_state TEXT NOT NULL,
-                    workspace_id TEXT
+                    workspace_id TEXT,
+                    claimed_at_us INTEGER
                 )
             """)
             connection.executemany(
-                "INSERT INTO lifecycle_records VALUES (?, ?, ?, ?, ?, ?, ?)", original_rows,
+                "INSERT INTO lifecycle_records VALUES (?, ?, ?, ?, ?, ?, ?, ?)", original_rows,
             )
             connection.execute(
                 "CREATE INDEX lifecycle_expiration_idx ON lifecycle_records (expires_at_us, sandbox_id)"
